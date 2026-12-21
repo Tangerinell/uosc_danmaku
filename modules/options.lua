@@ -15,18 +15,25 @@ options = {
     tmdb_api_key = "NmJmYjIxOTZkNzIyN2UyMTIzMGM3Y2YzZjQ4MDNkZGM=",
     -- 自动加载弹幕开关
     auto_load = false,
+    -- 自动匹配总开关；关闭后不进行联网自动搜索，但不影响本地 XML 自动加载或手动搜索。
+    -- 用户通过快捷键或 uosc 控件切换后的状态会持久化到 history_path，
+    -- 因而跨文件和重启保持；此值只作为首次运行时的默认值。
+    auto_matching = true,
+    -- 弹幕显示开关的初始状态；历史文件中已有 show_danmaku 时以历史状态为准。
+    show_danmaku_default = false,
     -- 自动加载可能支持的 url 视频文件实现弹幕关联记忆和继承，配合播放列表食用效果最佳
     autoload_for_url = false,
-    -- 当自动弹幕加载失败时，自动弹出搜索框让用户手动搜索
-    auto_fallback_search = false,
+    -- 自动匹配到多集剧集、但标题没有明确集数且目录没有匹配历史时的处理方式：
+    -- skip=不加载并提示，menu=打开剧集列表让用户选择，first=直接选择第一集
+    auto_match_ambiguous_action = "skip",
     -- 自动加载播放文件同目录下同名的 xml 格式的弹幕文件
     autoload_local_danmaku = false,
     -- 播放结束时自动保存弹幕为xml文件
     save_danmaku = false,
-    -- 指定弹幕保存目录。为空时保存到视频同目录；目录需要用户提前创建
+    -- ISO/光盘/网络媒体的弹幕保存目录；普通本地视频始终保存到视频同目录
     save_danmaku_path = "",
-    -- 指定 save_danmaku_path 的应用范围：local / url / all
-    save_danmaku_path_mode = "local",
+    -- 普通本地视频的保存位置：same_dir / specified_dir；指定目录为空时回退到视频同目录
+    save_danmaku_local_mode = "same_dir",
     -- 向 HTTP 请求时使用的 User Agent
     user_agent = "mpv_danmaku/1.0",
     -- 可选：向 HTTP 请求时使用的代理，默认禁用
@@ -35,6 +42,10 @@ options = {
     cookie_file = "",
     -- 使用 fps 视频滤镜，大幅提升弹幕平滑度。默认禁用
     vf_fps = false,
+    -- 播放期间是否一直保留 fps 滤镜；开启后关闭弹幕不会重建视频滤镜链
+    vf_fps_keep = false,
+    -- Dolby Vision 片源是否允许使用弹幕 fps 滤镜。
+    vf_fps_dolby_vision = false,
     -- 设置要使用的 fps 滤镜参数
     fps = "60/1.001",
     -- 指定合并重复弹幕的时间间隔的容差值，单位为秒。默认值: -1，表示禁用
@@ -54,6 +65,8 @@ options = {
     -- 自定义插件快捷键，若 mpv.conf 里设置 input-default-bindings=no 将禁用以下两个选项
     open_search_danmaku_menu_key = "Ctrl+d",
     show_danmaku_keyboard_key = "j",
+    -- 自动匹配总开关快捷键；留空表示不额外注册快捷键
+    auto_matching_keyboard_key = "",
     -- 中文简繁转换。0-不转换，1-转换为简体，2-转换为繁体
     chConvert = 0,
     --滚动弹幕的显示时间
@@ -87,6 +100,7 @@ options = {
     message_y = 30,
     -- 自定义标题解析中的额外替换规则，内容格式为 JSON 字符串，替换模式为 lua 的 string.gsub 函数
     -- 同时支持 JSON 规则文件路径（如 ~~/script-opts/title_replace.json ），文件内容格式与示例字符串规则相同
+    -- 规则文件在每次解析标题时现场读取，修改后无需重启 mpv；留空表示不做任何自定义替换
     --! 注意：由于 mpv 的 lua 版本限制，自定义规则只支持形如 %n 的捕获组写法，即示例用法，不支持直接替换字符的写法
     title_replace = [[
        [{ 
