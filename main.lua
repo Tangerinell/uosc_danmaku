@@ -512,23 +512,46 @@ function read_danmaku_source_record(path)
     end
 end
 
+-- ISO 文件以及 dvd://、bd:// 等协议媒体没有可写的视频文件位置，
+-- 因此使用 save_danmaku_path；普通本地视频按 save_danmaku_local_mode 决定位置。
+local function is_iso_media(path)
+    if type(path) ~= "string" or is_protocol(path) then return false end
+    local clean_path = path:gsub("[?#].*$", "")
+    return clean_path:lower():match("%.iso$") ~= nil
+end
+
+local function get_custom_danmaku_directory()
+    if options.save_danmaku_path == "" then return nil end
+    local directory = mp.command_native({"expand-path", options.save_danmaku_path})
+    if type(directory) ~= "string" or directory == "" then return nil end
+    return directory
+end
+
+local function local_danmaku_uses_custom_directory(custom_dir)
+    if not custom_dir then return false end
+    local mode = tostring(options.save_danmaku_local_mode or "same_dir"):lower()
+    return mode == "specified_dir" or mode == "custom_dir" or mode == "custom" or mode == "path"
+end
+
 local function get_save_danmaku_output(path, filename)
     if not path or not filename then return nil end
 
-    local custom_dir = options.save_danmaku_path ~= "" and
-        mp.command_native({"expand-path", options.save_danmaku_path}) or nil
     local is_url = is_protocol(path)
-    local mode = options.save_danmaku_path_mode
-    local dir = nil
+    local is_iso = is_iso_media(path)
+    local custom_dir = get_custom_danmaku_directory()
+    local needs_custom_dir = is_url or is_iso or local_danmaku_uses_custom_directory(custom_dir)
 
-    if mode ~= "url" and mode ~= "all" then
-        mode = "local"
+    if needs_custom_dir then
+        -- ISO/光盘/网络资源没有普通文件位置；普通本地视频在未指定目录时回退到同目录。
+        if not custom_dir and (is_url or is_iso) then return nil end
+        if not custom_dir then needs_custom_dir = false end
     end
 
-    if custom_dir and (mode == "all" or (mode == "url" and is_url) or (mode == "local" and not is_url)) then
+    if needs_custom_dir then
+
         local output_name = sanitize_filename(filename)
         if not is_url then
-            dir = get_parent_directory(path)
+            local dir = get_parent_directory(path)
             local _, parent_name = dir and utils.split_path(dir:sub(1, -2))
             if parent_name and parent_name ~= "" then
                 output_name = sanitize_filename(parent_name .. "_" .. filename)
@@ -537,15 +560,48 @@ local function get_save_danmaku_output(path, filename)
         return utils.join_path(custom_dir, output_name .. ".xml")
     end
 
-    if is_url then
-        return nil
-    end
-
-    dir = get_parent_directory(path)
+    local dir = get_parent_directory(path)
     if not dir then
         return nil
     end
     return utils.join_path(dir, filename .. ".xml")
+end
+
+-- 保存前创建指定目录，支持多级目录；默认视频目录不做额外创建。
+local function ensure_danmaku_directory(directory)
+    if not directory or directory == "" then return false end
+    if ensure_directory(directory) then return true end
+    msg.error("创建弹幕保存目录失败：" .. tostring(directory))
+    return false
+end
+
+-- 查找保存过的本地 XML。普通本地视频优先查视频同目录；ISO、光盘和 URL
+-- 直接按 get_save_danmaku_output 查询指定目录，避免再次发起网络请求。
+-- 文件名必须与当前完整标题对应，不使用标题搜索的逐步缩短候选或归一化扫描。
+local function find_saved_danmaku(path, filename)
+    if not options.autoload_local_danmaku or not path then return nil end
+
+    local search_filename = filename
+    if is_protocol(path) then
+        search_filename = mp.get_property("media-title")
+    end
+    if not search_filename or search_filename == "" then return nil end
+
+    -- 保存和查找始终使用同一个路径决策；指定目录为空时由
+    -- get_save_danmaku_output 回退到普通本地视频同目录。
+    local saved_xml = get_save_danmaku_output(path, search_filename)
+    if saved_xml and file_exists(saved_xml) then return saved_xml end
+    return nil
+end
+
+local function load_saved_danmaku(path, filename)
+    local danmaku_xml = find_saved_danmaku(path, filename)
+    if not danmaku_xml then return false end
+
+    ENABLED = true
+    msg.info("从本地字幕目录加载弹幕：" .. danmaku_xml)
+    add_danmaku_source_local(danmaku_xml)
+    return true
 end
 
 -- 视频播放时保存弹幕
@@ -553,7 +609,17 @@ function save_danmaku(not_forced)
     local path = mp.get_property("path")
     local filename = is_protocol(path) and mp.get_property("media-title") or mp.get_property('filename/no-ext')
     local danmaku_out = get_save_danmaku_output(path, filename)
-    if not danmaku_out or (not file_exists(danmaku_out)
+    local output_dir = danmaku_out and utils.split_path(danmaku_out)
+    local custom_dir = options.save_danmaku_path ~= "" and
+        mp.command_native({"expand-path", options.save_danmaku_path}) or nil
+    local function comparable_directory(value)
+        value = tostring(value or ""):gsub("\\", "/"):gsub("/+%s*$", "")
+        return PLATFORM == "windows" and value:lower() or value
+    end
+    local using_custom_dir = custom_dir and output_dir and
+        comparable_directory(custom_dir) == comparable_directory(output_dir)
+    local directory_ready = not using_custom_dir or ensure_danmaku_directory(output_dir)
+    if not danmaku_out or not directory_ready or (not file_exists(danmaku_out)
     and not is_writable(danmaku_out)) then
         show_message("此弹幕文件不支持保存至本地")
         msg.warn("此弹幕文件不支持保存至本地")
