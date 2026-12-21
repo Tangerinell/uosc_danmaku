@@ -3,42 +3,34 @@ local utils = require("mp.utils")
 local unpack = unpack or table.unpack
 
 input_loaded, input = pcall(require, "mp.input")
-
-local input_requested_cbs, input_live_cbs = {}, {}
-local function input_open(cb)
-    table.insert(input_requested_cbs, cb)
-    input.get(cb)
-    mp.register_script_message("input-event", function(type, args)
-        local params = utils.parse_json(args or "") or {}
-        local cb
-        if type == "opened" then
-            cb = table.remove(input_requested_cbs, 1)
-            if cb then
-                table.insert(input_live_cbs, cb)
-            end
-        elseif type == "closed" then
-            cb = table.remove(input_live_cbs, 1)
-            if #input_requested_cbs > 0 then
-                return
-            end
-        else
-            cb = input_live_cbs[#input_live_cbs] or input_requested_cbs[#input_requested_cbs]
-        end
-        if cb and cb[type] then
-            local suggestions, completion_start_position = cb[type](unpack(params))
-            if type == "complete" and suggestions then
-                mp.commandv("script-message-to", "console", "complete",
-                            utils.format_json(suggestions), completion_start_position)
-            end
-        end
-    end)
-end
-
 uosc_available = false
-latest_menu_anime = {}
+-- 使用字符串保存菜单 JSON；空字符串表示当前没有可返回的搜索菜单。
+latest_menu_anime = ""
 local active_request_cancel = nil
 local active_request_type = nil
 local request_cancelled = false
+local search_generation = 0
+local manual_search_cache = nil
+local manual_search_cache_path = nil
+
+local function current_manual_search_cache_path()
+    return mp.get_property("path") or ""
+end
+
+local function clear_manual_search_cache()
+    manual_search_cache = nil
+    manual_search_cache_path = nil
+    latest_menu_anime = ""
+end
+
+local function get_manual_search_cache()
+    if not manual_search_cache or manual_search_cache_path ~= current_manual_search_cache_path() then
+        return nil
+    end
+    return manual_search_cache
+end
+
+mp.register_event("file-loaded", clear_manual_search_cache)
 
 -- 如果 latest_menu_anime 中存在首项为加载占位，移除它（兼容完整 menu props 或 items 数组）
 local function strip_loading_from_latest_menu_anime()
@@ -86,6 +78,29 @@ local function make_build_args(encoded_query)
     end
 end
 
+-- 构造搜索完成统计条目：结果总数 + 失败数据源提示（合入上游 #433）
+local function build_search_summary(ctx, final_items)
+    local result_count = ctx.total_count or #final_items
+    local summary = {
+        title = string.format("搜索完成，共 %d 个结果", result_count),
+        italic = true,
+        keep_open = true,
+        selectable = false,
+        icon = "done_all",
+    }
+    if result_count == 0 then
+        summary.title = "搜索完成，无结果"
+        summary.icon = "info"
+    end
+    if (ctx.failed_servers or 0) > 0 then
+        summary.title = summary.title .. string.format("（%d 个数据源请求失败）", ctx.failed_servers)
+        summary.icon = "warning"
+    end
+    -- 首行插入：result_count 依赖去重计数，故在结果列表拼好后再插入
+    table.insert(final_items, 1, summary)
+    return final_items
+end
+
 local function make_handle_response(ctx)
     return function(server, err, out)
         if request_cancelled then
@@ -94,11 +109,10 @@ local function make_handle_response(ctx)
         end
 
         local function do_final_update()
-            if request_cancelled then return end
-            if ctx.rendered then return end
-            ctx.rendered = true
-
             local final_items = {}
+            for _, item in ipairs(ctx.items) do
+                table.insert(final_items, item)
+            end
             -- 按配置的 server 顺序拼接每个 server 的结果
             for _, srv in ipairs(ctx.server_order or {}) do
                 local list = ctx.server_items and ctx.server_items[srv]
@@ -106,32 +120,11 @@ local function make_handle_response(ctx)
                     for _, v in ipairs(list) do table.insert(final_items, v) end
                 end
             end
-
-            -- result_count 用去重后的总数；total_count 缺失时退化为条目数
-            local result_count = ctx.total_count or #final_items
-            local summary = {
-                title = string.format("搜索完成，共 %d 个结果", result_count),
-                italic = true,
-                keep_open = true,
-                selectable = false,
-                icon = "done_all",
-            }
-            if result_count == 0 then
-                summary.title = "搜索完成，无结果"
-                summary.icon = "info"
-            end
-            if (ctx.failed_servers or 0) > 0 then
-                summary.title = summary.title .. string.format("（%d 个数据源请求失败）",ctx.failed_servers)
-                summary.icon = "warning"
-            end
-            -- 首行插入，由于result_count需要#final_items，所以该处代码需放置结果列表后面
-            table.insert(final_items, 1, summary)
-
+            build_search_summary(ctx, final_items)
+            if request_cancelled then return end
             if uosc_available then
-                latest_menu_anime = update_menu_uosc(ctx.menu_type, ctx.menu_title, final_items,
-                                                     ctx.footnote, ctx.menu_cmd, ctx.query)
+                latest_menu_anime = update_menu_uosc(ctx.menu_type, ctx.menu_title, final_items, ctx.footnote, ctx.menu_cmd, ctx.query)
             else
-                show_message("", 0)
                 latest_menu_anime = utils.format_json(final_items)
                 if input_loaded then
                     input.terminate()
@@ -142,11 +135,9 @@ local function make_handle_response(ctx)
             end
         end
 
-        -- 挂到 ctx 上，供 get_animes 的 final_cb 兜底调用
-        ctx.render_final = do_final_update
         if err then
-            ctx.failed_servers = (ctx.failed_servers or 0) + 1
             msg.debug(("search anime failed for %s: %s"):format(server, tostring(err)))
+            ctx.failed_servers = (ctx.failed_servers or 0) + 1
             ctx.remaining.n = math.max(0, ctx.remaining.n - 1)
             if ctx.remaining.n == 0 then pcall(do_final_update) end
             return
@@ -197,6 +188,9 @@ local function make_handle_response(ctx)
                 icon = "spinner",
             })
         end
+        for _, item in ipairs(ctx.items) do
+            table.insert(display_items, item)
+        end
         -- 按 server_order 拼接当前已收到的结果
         for _, srv in ipairs(ctx.server_order or {}) do
             local list = ctx.server_items and ctx.server_items[srv]
@@ -214,7 +208,6 @@ local function make_handle_response(ctx)
                 show_message("", 0)
                 input.terminate()
                 mp.add_timeout(0.1, function()
-                    if ctx.rendered then return end
                     latest_menu_anime = utils.format_json(display_items)
                     open_menu_select(display_items)
                 end)
@@ -229,7 +222,7 @@ local function make_handle_response(ctx)
 end
 
 -- 打开番剧数据匹配菜单
-function get_animes(query, filter_note)
+function get_animes(query, filter_note, extra_items)
     local encoded_query = url_encode(query)
     local all_metas = get_api_server_list(options.api_server, true)
     local server_hint = ""
@@ -262,19 +255,19 @@ function get_animes(query, filter_note)
         end
     end
 
-    local items = {}
+    local items = extra_items or {}
     local seen = {}
     local first_opened = false
     local remaining = #servers
     local total_servers = remaining
     local server_items = {}
     local server_order = servers
-    local total_count = 0
+    local total_count = #items
     request_cancelled = false
 
     local message = server_hint .. "加载数据中..."
     local menu_type = "menu_anime"
-    local menu_title = "在此处输入番剧名称"
+    local menu_title = "在此处输入视频名称"
     local footnote = "使用enter或ctrl+enter进行搜索"
     local menu_cmd = { "script-message-to", mp.get_script_name(), "search-anime-event" }
 
@@ -316,17 +309,208 @@ function get_animes(query, filter_note)
         server_order = server_order,
         server_notes = server_notes,
         total_count = total_count,
-        failed_servers = 0,
-        rendered = false,
     }
 
     local handle_response = make_handle_response(ctx)
 
     local cancel_fn = parallel_requests(servers, build_args, handle_response, function()
-        if ctx.render_final then pcall(ctx.render_final) end
+        if request_cancelled then return end
+        local final_items = {}
+        for _, item in ipairs(ctx.items) do
+            table.insert(final_items, item)
+        end
+        for _, srv in ipairs(ctx.server_order or {}) do
+            local list = ctx.server_items and ctx.server_items[srv]
+            if list and type(list) == 'table' then
+                for _, v in ipairs(list) do table.insert(final_items, v) end
+            end
+        end
+        build_search_summary(ctx, final_items)
+        if uosc_available then
+            latest_menu_anime = update_menu_uosc(ctx.menu_type, ctx.menu_title, final_items, ctx.footnote, ctx.menu_cmd, ctx.query)
+        else
+            latest_menu_anime = utils.format_json(final_items)
+            if not ctx.first_opened.val and input_loaded and #final_items > 0 then
+                ctx.first_opened.val = true
+                show_message("", 0)
+                input.terminate()
+                mp.add_timeout(0.1, function()
+                    open_menu_select(final_items)
+                end)
+            end
+        end
     end, { concurrency = 5, per_request_timeout = 60 })
     active_request_cancel = cancel_fn
     active_request_type = menu_type
+end
+
+-- 执行一次外部源 + 弹弹 Play 搜索，但不打开菜单。
+local function search_anime_background_once(query, class, filter_note, callback)
+    get_extra_search_items_async(query, class, function(extra_items)
+        local encoded_query = url_encode(query)
+        local all_server_metas = get_api_server_list(options.api_server, true)
+        local server_metas = all_server_metas
+        if filter_note and filter_note ~= "" then
+            local matched = {}
+            for _, meta in ipairs(all_server_metas) do
+                if meta.note and meta.note == filter_note then
+                    table.insert(matched, meta)
+                end
+            end
+            if #matched > 0 then server_metas = matched end
+        end
+        local servers = {}
+        for _, meta in ipairs(server_metas) do
+            table.insert(servers, meta.url)
+        end
+
+        local items = extra_items or {}
+        local seen = {}
+        local server_items = {}
+        local server_order = servers
+
+        if #servers == 0 then
+            callback(items)
+            return
+        end
+
+        local function build_args(server)
+            local url = server .. "/api/v2/search/anime?keyword=" .. encoded_query
+            return make_danmaku_request_args("GET", url)
+        end
+
+        local function handle_response(server, err, out)
+            if err then
+                msg.debug(("background search failed for %s: %s"):format(server, tostring(err)))
+                return
+            end
+
+            local data = utils.parse_json(out)
+            if not data or not data.animes then return end
+
+            for _, anime in ipairs(data.animes) do
+                local key = anime.bangumiId or (anime.animeTitle and anime.animeTitle:gsub("%s+", " ") or nil)
+                if key and not seen[key] then
+                    seen[key] = true
+                    server_items[server] = server_items[server] or {}
+                    table.insert(server_items[server], {
+                        title = anime.animeTitle,
+                        hint = anime.typeDescription,
+                        auto_type = anime.type,
+                        value = {
+                            "script-message-to", mp.get_script_name(), "search-episodes-event",
+                            anime.animeTitle, anime.bangumiId, server,
+                        },
+                    })
+                end
+            end
+        end
+
+        parallel_requests(servers, build_args, handle_response, function()
+            for _, server in ipairs(server_order) do
+                local list = server_items[server]
+                if list then
+                    for _, item in ipairs(list) do
+                        table.insert(items, item)
+                    end
+                end
+            end
+            callback(items)
+        end, { concurrency = 5, per_request_timeout = 60 })
+    end)
+end
+
+-- 在搜索无结果时按标题自身的结构逐步缩短，避免为日期或片源格式维护特例。
+-- callback 收到的 items 顺序与手动搜索菜单一致：外部源结果在前，随后是
+-- 按 api_server 配置顺序合并的弹弹 Play 结果。
+function search_anime_background(query, callback, class, filter_note, accept_results)
+    local candidates = get_title_search_candidates(query)
+    local index = 1
+
+    local function try_next()
+        local candidate = candidates[index]
+        if not candidate then
+            callback({}, query)
+            return
+        end
+
+        search_anime_background_once(candidate, class, filter_note, function(items)
+            local has_results = items and #items > 0
+            local accepted = has_results and (not accept_results or accept_results(items, candidate))
+            if accepted then
+                callback(items, candidate)
+                return
+            end
+            index = index + 1
+            try_next()
+        end)
+    end
+
+    try_next()
+end
+
+-- 缓存搜索结果菜单，供剧集详情页的“返回搜索结果”恢复使用。
+-- 自动后台搜索只调用此函数，不会打开或更新当前 UI。
+function cache_anime_search_results(query, items, remember_manual)
+    local result_items = items or {}
+    if #result_items == 0 then
+        result_items = {
+            {
+                title = "无结果",
+                value = "",
+                selectable = false,
+            }
+        }
+    end
+
+    local menu_cmd = { "script-message-to", mp.get_script_name(), "search-anime-event" }
+    if uosc_available then
+        latest_menu_anime = utils.format_json({
+            type = "menu_anime",
+            title = "在此处输入视频名称",
+            search_style = "palette",
+            search_debounce = "submit",
+            on_search = menu_cmd,
+            footnote = "使用enter或ctrl+enter进行搜索",
+            search_suggestion = query,
+            items = result_items,
+        })
+    else
+        latest_menu_anime = utils.format_json(result_items)
+    end
+    if remember_manual then
+        manual_search_cache = latest_menu_anime
+        manual_search_cache_path = current_manual_search_cache_path()
+    end
+    return result_items
+end
+
+local function show_anime_search_results(query, items)
+    local result_items = cache_anime_search_results(query, items, true)
+    local menu_cmd = { "script-message-to", mp.get_script_name(), "search-anime-event" }
+    if uosc_available then
+        latest_menu_anime = update_menu_uosc(
+            "menu_anime",
+            "在此处输入视频名称",
+            result_items,
+            "使用enter或ctrl+enter进行搜索",
+            menu_cmd,
+            query
+        )
+        if manual_search_cache and manual_search_cache_path == current_manual_search_cache_path() then
+            manual_search_cache = latest_menu_anime
+        end
+    elseif input_loaded then
+        latest_menu_anime = utils.format_json(result_items)
+        if manual_search_cache and manual_search_cache_path == current_manual_search_cache_path() then
+            manual_search_cache = latest_menu_anime
+        end
+        show_message("", 0)
+        input.terminate()
+        mp.add_timeout(0.1, function()
+            open_menu_select(result_items)
+        end)
+    end
 end
 
 function get_episodes(animeTitle, bangumiId, api_server)
@@ -337,21 +521,6 @@ function get_episodes(animeTitle, bangumiId, api_server)
     local menu_type = "menu_episodes"
     local menu_title = "剧集信息"
     local footnote = "使用 / 打开筛选"
-
-    -- 解析当前视频所属集数，用于菜单打开时自动定位
-    local current_episode = nil
-    local filename = mp.get_property("filename")
-    if filename then
-        current_episode = get_episode_number(filename)
-    end
-    if current_episode == nil then
-        -- 本地文件名解析失败时（如协议流/纯标题），回退到标题解析
-        local _, _, ep = parse_title()
-        current_episode = tonumber(ep)
-    end
-    if current_episode ~= nil then
-        current_episode = math.floor(current_episode)
-    end
 
     if uosc_available then
         active_request_type = menu_type
@@ -421,26 +590,15 @@ function get_episodes(animeTitle, bangumiId, api_server)
             return
         end
 
-        local episode_index = nil
         for _, episode in ipairs(response.bangumi.episodes) do
             table.insert(items, {
                 title = episode.episodeTitle,
                 hint = episode.episodeNumber,
                 value = { "script-message-to", mp.get_script_name(), "load-danmaku",
                 animeTitle, episode.episodeTitle, episode.episodeId, api_server },
-                keep_open = false,
+                keep_open = true,
                 selectable = true,
             })
-
-            -- 标记标题推定集数：仅首个匹配项，定位索引 + hint 前缀
-            if current_episode ~= nil and episode_index == nil then
-                local ep_num = tonumber(episode.episodeNumber)
-                    or tonumber(tostring(episode.episodeNumber):match("%d+"))
-                if ep_num ~= nil and math.floor(ep_num) == current_episode then
-                    items[#items].hint = "▶ " .. episode.episodeNumber
-                    episode_index = #items
-                end
-            end
         end
 
         -- ====== 新增：更新 latest_menu_anime ======
@@ -456,26 +614,27 @@ function get_episodes(animeTitle, bangumiId, api_server)
                     end
                 end
                 latest_menu_anime = utils.format_json(menu_table)
+                if manual_search_cache and manual_search_cache_path == current_manual_search_cache_path() then
+                    manual_search_cache = latest_menu_anime
+                end
             end
         end
 
         if uosc_available then
             footnote = mp.get_property("filename")
-            update_menu_uosc(menu_type, menu_title, items, footnote,
-                             nil, nil, nil, nil, episode_index)
+            update_menu_uosc(menu_type, menu_title, items, footnote)
         elseif input_loaded then
             show_message("", 0)
             input.terminate()
             mp.add_timeout(0.1, function()
-                open_menu_select(items, nil, episode_index)
+                open_menu_select(items)
             end)
         end
     end)
     active_request_type = menu_type
 end
 
-function update_menu_uosc(menu_type, menu_title, menu_item, menu_footnote, menu_cmd,
-                          query, message_icon, on_close, selected_index)
+function update_menu_uosc(menu_type, menu_title, menu_item, menu_footnote, menu_cmd, query, message_icon, on_close)
     local items = {}
     if type(menu_item) == "string" then
         table.insert(items, {
@@ -494,7 +653,11 @@ function update_menu_uosc(menu_type, menu_title, menu_item, menu_footnote, menu_
     local menu_props = {
         type = menu_type,
         title = menu_title,
-        search_style = menu_cmd and "palette" or "on_demand",
+        -- 剧集选择页需要在添加弹幕后继续显示二级状态页；返回按钮会用
+        -- open-menu 主动替换当前菜单，因此菜单级保持打开不会阻止返回。
+        keep_open = menu_type == "menu_episodes" or menu_type == "menu_source_added",
+        search_style = menu_type == "menu_source_added" and "disabled" or
+            (menu_cmd and "palette" or "on_demand"),
         search_debounce = menu_cmd and "submit" or 0,
         on_search = menu_cmd,
         footnote = menu_footnote,
@@ -502,17 +665,20 @@ function update_menu_uosc(menu_type, menu_title, menu_item, menu_footnote, menu_
         items = items,
     }
 
+    -- UOSC 的默认菜单回调会在执行条目命令后关闭菜单。剧集选择页需要
+    -- 执行命令后继续显示状态页，因此由脚本接管该菜单的 activate 事件。
+    if menu_type == "menu_anime" or menu_type == "menu_episodes" or
+        menu_type == "menu_details" or menu_type == "menu_source_added" then
+        menu_props.callback = { mp.get_script_name(), "episode-menu-event" }
+    end
+
     if on_close ~= nil then
         menu_props.on_close = on_close
-    end
-    
-    if selected_index ~= nil then
-        menu_props.selected_index = selected_index
     end
 
     local current_menu_type = mp.get_property_native('user-data/uosc/menu/type')
     local cmd = "open-menu"
-    if not selected_index and current_menu_type and tostring(current_menu_type) == tostring(menu_type) then
+    if current_menu_type and tostring(current_menu_type) == tostring(menu_type) then
         cmd = "update-menu"
     end
 
@@ -522,7 +688,46 @@ function update_menu_uosc(menu_type, menu_title, menu_item, menu_footnote, menu_
     return json_props
 end
 
-function open_menu_select(menu_items, is_time, default_item)
+mp.register_script_message("episode-menu-event", function(event_json)
+    local event = utils.parse_json(event_json or "")
+    if type(event) ~= "table" or event.type ~= "activate" then return end
+    local value = event.value
+    if type(value) == "table" then
+        mp.commandv(unpack(value))
+    elseif type(value) == "string" and value ~= "" then
+        mp.command(value)
+    end
+end)
+
+function show_manual_source_added_menu(_, anime_title, episode_title)
+    if not uosc_available then return end
+    update_menu_uosc("menu_source_added", "弹幕源添加成功", {
+        {
+            title = "已选择：" .. tostring(anime_title or ""),
+            hint = tostring(episode_title or ""),
+            value = "",
+            italic = true,
+            selectable = false,
+            align = "center",
+        },
+        {
+            title = "弹幕源添加成功",
+            value = "",
+            italic = true,
+            selectable = false,
+            keep_open = true,
+            align = "center",
+        },
+        {
+            title = "↩️ 返回搜索结果",
+            value = { "script-message-to", mp.get_script_name(), "open-latest-menu-anime" },
+            keep_open = true,
+            selectable = true,
+        },
+    }, "已添加弹幕源")
+end
+
+function open_menu_select(menu_items, is_time)
     local item_titles, item_values = {}, {}
     for i, v in ipairs(menu_items) do
         item_titles[i] = is_time and "[" .. v.hint .. "] " .. v.title or
@@ -530,10 +735,9 @@ function open_menu_select(menu_items, is_time, default_item)
         item_values[i] = v.value
     end
     mp.commandv('script-message-to', 'console', 'disable')
-    input_open({
+    input.select({
         prompt = is_time and '筛选:' or '选择:',
         items = item_titles,
-        default_item = default_item,
         submit = function(id)
             input.terminate()
             perform_cancel_active_request()
@@ -552,79 +756,39 @@ function open_menu_select(menu_items, is_time, default_item)
     })
 end
 
+-- 获取手动搜索输入框的默认文字：优先媒体标题，其次完整文件名，最后回退到路径文件名。
+-- 这里只决定输入框预填内容，不参与自动匹配或搜索候选生成。
+local function get_manual_search_default()
+    local value = mp.get_property("media-title")
+    if not value or value == "" then
+        value = mp.get_property("filename/no-ext")
+    end
+
+    local from_path = false
+    if (not value or value == "") then
+        local path = mp.get_property("path")
+        if path and path ~= "" then
+            value = url_decode(path) or path
+            from_path = true
+        end
+    end
+    if not value or value == "" then return end
+
+    value = normalize_title_whitespace(url_decode(value) or value)
+    if value:find("[/\\\\]") then
+        value = value:gsub("[/\\\\]+$", "")
+        value = value:match("([^/\\\\]+)$") or value
+    end
+    if from_path then
+        value = value:gsub("%.[^%.]+$", "")
+    end
+    return value:gsub("^%s*(.-)%s*$", "%1")
+end
+
 -- 打开弹幕输入搜索菜单
-local function build_search_menu_props()
-    -- 构建搜索菜单 props，供打开与删除后原地刷新复用
-    local items = {}
-
-    if DANMAKU.anime and DANMAKU.episode then
-        local episode = DANMAKU.episode:gsub("%s.-$","")
-        episode = episode:match("^(第.*[话回集]+)%s*") or episode
-        items[#items + 1] = {
-            title = string.format("已关联弹幕：%s-%s", DANMAKU.anime, episode),
-            bold = true,
-            italic = true,
-            keep_open = true,
-            selectable = false,
-        }
-    end
-
-    items[#items + 1] = {
-        hint = "  追加|ds或|dy或|dm可搜索电视剧|电影|国漫",
-        keep_open = true,
-        selectable = false,
-    }
-
-    -- 首个可选条目承载「回车即搜索识别到的名称」。uosc 打开菜单时会预选中第一个可选条目，
-    -- 且回车优先激活选中项（elements/Menu.lua:1260）；若预选中的是历史条目，回车就会搜到
-    -- 最新一条历史而不是输入框里的名称。输入框内容一旦变化，uosc 会自行清除选中项
-    -- （elements/Menu.lua:1014-1017），因此手动改过内容后回车仍会提交改后的文本。
-    local suggested_title = parse_title()
-    if suggested_title and suggested_title ~= "" then
-        items[#items + 1] = {
-            title = "搜索：" .. suggested_title,
-            value = suggested_title,
-            keep_open = false,
-            selectable = true,
-        }
-    end
-
-    -- 追加搜索历史条目，点击直接重新搜索，条目操作提供单条删除
-    for _, item in ipairs(get_search_history()) do
-        items[#items + 1] = {
-            title = item.keyword,
-            hint = item.time > 0 and os.date("%Y/%m/%d %H:%M", item.time) or nil,
-            icon = "history",
-            value = item.keyword,
-            actions = {{icon = "delete", name = "delete", label = "删除此记录"}},
-            keep_open = false,
-            selectable = true,
-        }
-    end
-
-    return {
-        type = "menu_danmaku",
-        title = "在此处输入番剧名称",
-        search_style = "palette",
-        search_debounce = "submit",
-        search_suggestion = parse_title(),
-        on_search = { "script-message-to", mp.get_script_name(), "search-anime-event" },
-        footnote = "使用enter或ctrl+enter进行搜索",
-        items = items,
-        -- 条目操作必须配 callback 才会派发：uosc 在未设置 callback 时忽略 event.action
-        item_actions_place = "outside",
-        callback = { mp.get_script_name(), 'setup-danmaku-search-history' },
-    }
-end
-
-function open_input_menu_uosc()
-    local json_props = utils.format_json(build_search_menu_props())
-    mp.commandv("script-message-to", "uosc", "open-menu", json_props)
-end
-
 function open_input_menu_get()
     mp.commandv('script-message-to', 'console', 'disable')
-    local title = parse_title()
+    local title = get_manual_search_default()
     local history_items = get_search_history()
 
     local function build_log(select_text)
@@ -647,8 +811,8 @@ function open_input_menu_get()
         input.set_log(log)
     end
 
-    input_open({
-        prompt = '番剧名称:',
+    input.get({
+        prompt = '视频名称:',
         default_text = title,
         cursor_position = title and #title + 1,
         opened = function() build_log() end,
@@ -671,10 +835,94 @@ function open_input_menu_get()
     })
 end
 
+-- 构建手动搜索菜单 props（uosc）：预填识别标题 + 尾部追加搜索历史条目，两样共存。
+-- 条目激活与删除操作统一交给 setup-danmaku-search-history 处理。
+local function build_search_menu_props()
+    local items = {}
+    local search_title = get_manual_search_default()
+
+    if DANMAKU.anime and DANMAKU.episode then
+        local episode = DANMAKU.episode:gsub("%s.-$","")
+        episode = episode:match("^(第.*[话回集]+)%s*") or episode
+        items[#items + 1] = {
+            title = string.format("已关联弹幕：%s-%s", DANMAKU.anime, episode),
+            bold = true,
+            italic = true,
+            keep_open = true,
+            selectable = false,
+        }
+    end
+
+    -- 追加搜索历史条目，点击直接重新搜索，条目操作提供单条删除
+    for _, item in ipairs(get_search_history()) do
+        items[#items + 1] = {
+            title = item.keyword,
+            hint = item.time > 0 and os.date("%Y/%m/%d %H:%M", item.time) or nil,
+            icon = "history",
+            value = item.keyword,
+            actions = {{icon = "delete", name = "delete", label = "删除此记录"}},
+            keep_open = false,
+            selectable = true,
+        }
+    end
+
+    return {
+        type = "menu_danmaku",
+        title = "在此处输入视频名称",
+        search_style = "palette",
+        search_debounce = "submit",
+        search_suggestion = search_title,
+        on_search = { "script-message-to", mp.get_script_name(), "search-anime-event" },
+        footnote = "使用enter或ctrl+enter进行搜索",
+        items = items,
+        -- 条目操作必须配 callback 才会派发：uosc 在未设置 callback 时忽略 event.action；
+        -- 设置后条目激活也统一由脚本处理
+        item_actions_place = "outside",
+        callback = { mp.get_script_name(), 'setup-danmaku-search-history' },
+    }
+end
+
+function open_input_menu_uosc()
+    local cached_results = get_manual_search_cache()
+    if cached_results then
+        mp.commandv("script-message-to", "uosc", "open-menu", cached_results)
+        return
+    end
+
+    local json_props = utils.format_json(build_search_menu_props())
+    mp.commandv("script-message-to", "uosc", "open-menu", json_props)
+end
+
+mp.register_script_message('setup-danmaku-search-history', function(json)
+    -- 搜索菜单事件回调：条目激活复用原有搜索流程，删除操作移除单条历史
+    local event = utils.parse_json(json)
+    if event == nil or event.type ~= 'activate' then return end
+
+    if event.action == 'delete' then
+        if remove_search_history(event.value) then
+            -- 原地刷新菜单，保持菜单打开以便连续删除
+            local json_props = utils.format_json(build_search_menu_props())
+            mp.commandv("script-message-to", "uosc", "update-menu", json_props)
+        end
+        return
+    end
+
+    mp.commandv("script-message-to", mp.get_script_name(), "search-anime-event", event.value)
+end)
+
 function open_input_menu()
     if uosc_available then
         open_input_menu_uosc()
     elseif input_loaded then
+        local cached_results = get_manual_search_cache()
+        if cached_results then
+            local cached_items = utils.parse_json(cached_results)
+            if cached_items and cached_items.items then cached_items = cached_items.items end
+            if type(cached_items) == "table" then
+                open_menu_select(cached_items)
+                return
+            end
+        end
         mp.add_timeout(0.01, function()
             open_input_menu_get()
         end)
@@ -759,7 +1007,7 @@ function open_add_menu_get()
         return hints[action] or "按回车执行，获取输入源地址url的弹幕"
     end
 
-    input_open({
+    input.get({
         keep_open = true,
         prompt = "请在此输入源地址url: ",
         opened = function() show_menu() end,
@@ -940,7 +1188,7 @@ local menu_items_config = {
 -- 创建一个包含键顺序的表，这是样式菜单的排布顺序
 local ordered_keys = {"bold", "fontsize", "outline", "shadow", "scrolltime", "opacity", "displayarea"}
 
--- 打开弹幕样式设置菜单
+-- 设置弹幕样式菜单
 function open_style_menu_get(query, indicator)
     mp.commandv('script-message-to', 'console', 'disable')
     local menu_log = {}
@@ -976,7 +1224,6 @@ function open_style_menu_get(query, indicator)
             local item_config = { text = text, style = style }
             table.insert(menu_log, item_config)
         end
-        table.insert(menu_log, { text = " [B] 黑名单编辑 ", style = "{\\c&HCCCCCC&}" })
 
         table.insert(menu_log, { text = ("-"):rep(33), style = "{\\c&H888888&}" })
         if select_num == 0 then
@@ -1021,21 +1268,15 @@ function open_style_menu_get(query, indicator)
         input.set_log(menu_log)
     end
 
-    input_open({
+    input.get({
         keep_open = true,
-        prompt = "请在此输入操作（w/s|上移/下移，b|屏蔽词编辑）: ",
+        prompt = "请在此输入操作（w/s|上移/下移）: ",
         opened = function() build_menu() end,
         edited = function(text)
             text = text:gsub("^%s*(.-)%s*$", "%1")
 
             if text == "" then
                 build_menu()
-                return
-            end
-
-            if text:lower() == "b" then
-                input.terminate()
-                mp.commandv("script-message-to", mp.get_script_name(), "open_blacklist_menu")
                 return
             end
 
@@ -1092,13 +1333,6 @@ function open_style_menu_uosc(actived, status)
         end
         table.insert(items, item_config)
     end
-    table.insert(items, {
-        title = "弹幕屏蔽",
-        hint = "屏蔽词过滤规则",
-        keep_open = false,
-        selectable = true,
-        value = { "script-message-to", mp.get_script_name(), "open_blacklist_menu" },
-    })
 
     local menu_props = {
         type = "menu_style",
@@ -1171,7 +1405,7 @@ function open_delay_from_time_get(source, time, status)
         input.set_log(menu_log)
     end
 
-    input_open({
+    input.get({
         keep_open = true,
         prompt = "请输入要设置的延迟（秒或 XmYs）: ",
         opened = function() build_menu() end,
@@ -1234,7 +1468,7 @@ function open_delay_from_time(source, time, status)
     end
 end
 
--- 打开弹幕源延迟设置菜单
+-- 设置弹幕源延迟菜单
 function open_delay_menu_get(source, status)
     mp.commandv('script-message-to', 'console', 'disable')
     local menu_log = {}
@@ -1257,7 +1491,7 @@ function open_delay_menu_get(source, status)
             if src.data and not src.blocked then
                 local delay = 0
                 serial = serial + 1
-                select_num = (serial == tonumber(source)) and serial or select_num
+                select_num = (url == source) and serial or select_num
                 if src.delay_segments then
                     for _, seg in ipairs(src.delay_segments) do
                         if seg.start == 0 then
@@ -1308,7 +1542,7 @@ function open_delay_menu_get(source, status)
         input.set_log(menu_log)
     end
 
-    input_open({
+    input.get({
         keep_open = true,
         prompt = "请在此输入操作（w/s|上移/下移）: ",
         opened = function() build_menu() end,
@@ -1480,17 +1714,20 @@ function open_blacklist_menu_uosc(action, index)
             }
         end
     end
-    -- 格式提示（内联）
-    local hint
+    -- 格式提示（内联）与条目操作说明；txt 只有删除按钮，不能提示“修改 / 启停”
+    local hint, action_hint
     if state.ext == "txt" then
-        hint = "txt：每行一条，支持 lua 正则"
+        hint = "txt：每行一条，支持 lua 正则；每行始终生效，仅能删除"
+        action_hint = "输入屏蔽词回车添加；用条目按钮删除 ｜ "
     elseif state.ext == "xml" then
         hint = 'xml：<item enabled="true">t=词</item>'
+        action_hint = "输入屏蔽词回车添加；用条目按钮修改 / 启停 / 删除 ｜ "
     else
         hint = 'json：[{"type":0,"filter":"词","opened":true,"id":1}]'
+        action_hint = "输入屏蔽词回车添加；用条目按钮修改 / 启停 / 删除 ｜ "
     end
     local footnote = state.exists and not state.parse_failed
-        and ("输入屏蔽词回车添加；用条目按钮修改 / 启停 / 删除 ｜ " .. hint)
+        and (action_hint .. hint)
         or (not state.exists and "点击“新建”创建文件；或直接输入后回车（自动创建）" or hint)
     mp.commandv("script-message-to", "uosc", "open-menu", utils.format_json({
         type = "menu_blacklist", title = "请在此输入需添加的弹幕规则",
@@ -1535,7 +1772,7 @@ function open_blacklist_menu_select()
                 if ok then mp.add_timeout(0.05, open_blacklist_menu) end
             elseif action == "add" then
                 mp.commandv("script-message-to", "console", "disable")
-                input_open({
+                input.get({
                     prompt = "输入屏蔽词（回车添加）:",
                     submit = function(text)
                         input.terminate()
@@ -1583,7 +1820,7 @@ function open_blacklist_menu_select()
                         local op = a_values[a_id]
                         if op == "edit" then
                             mp.commandv("script-message-to", "console", "disable")
-                            input_open({
+                            input.get({
                                 prompt = "修改规则（原样写入）:",
                                 default_text = entry.pattern,
                                 submit = function(text)
@@ -1635,6 +1872,7 @@ local total_menu_items_config = {
     { title = "从源添加弹幕", action = "open_add_source_menu" },
     { title = "弹幕源延迟设置", action = "open_source_delay_menu" },
     { title = "弹幕样式", action = "open_danmaku_style_menu" },
+    { title = "弹幕屏蔽", action = "open_blacklist_menu" },
     { title = "弹幕内容", action = "open_content_danmaku_menu" },
 }
 
@@ -1680,7 +1918,7 @@ function open_add_total_menu_select()
     end
 
     mp.commandv('script-message-to', 'console', 'disable')
-    input_open({
+    input.select({
         prompt = '选择:',
         items = item_titles,
         submit = function(id)
@@ -1701,8 +1939,42 @@ function open_add_total_menu()
 end
 
 function toggle_danmaku_switch(value)
+    local enabled = value == "on"
     mp.commandv("script-message-to", "uosc", "set", "show_danmaku", value)
-    mp.set_property_bool(DANMAKU_SWITCH_ON, value == "on")
+    mp.set_property_bool(DANMAKU_SWITCH_ON, enabled)
+    update_danmaku_button(enabled)
+end
+
+-- 更新 UOSC 中的弹幕显示按钮。图标固定，仅让悬停提示反映当前状态。
+function update_danmaku_button(enabled)
+    mp.commandv(
+        "script-message-to",
+        "uosc",
+        "set-button",
+        "danmaku_display",
+        utils.format_json({
+            icon = "subtitles",
+            tooltip = enabled == true and "弹幕：开" or "弹幕：关",
+            command = "script-message show_danmaku_keyboard",
+        })
+    )
+end
+
+-- 更新由 UOSC controls 中 button:danmaku_auto 使用的自动匹配按钮状态。
+-- 这个按钮只反映自动匹配总开关，不跟随弹幕显示开关变化。
+-- 不使用 UOSC 的 active 高亮，避免开关状态过于醒目；状态通过悬浮提示显示。
+function update_auto_matching_button(enabled)
+    mp.commandv(
+        "script-message-to",
+        "uosc",
+        "set-button",
+        "danmaku_auto",
+        utils.format_json({
+            icon = "find_in_page",
+            tooltip = enabled == true and "弹幕自动匹配：开" or "弹幕自动匹配：关",
+            command = "script-message toggle-auto-matching",
+        })
+    )
 end
 
 mp.commandv(
@@ -1765,6 +2037,9 @@ mp.commandv(
     })
 )
 
+update_auto_matching_button(options.auto_matching ~= false)
+update_danmaku_button(false)
+
 
 mp.register_script_message('uosc-version', function()
     uosc_available = true
@@ -1775,38 +2050,14 @@ mp.register_script_message("set", function(prop, value)
     if prop ~= "show_danmaku" then
         return
     end
-
-    if value == "on" then
-        ENABLED = true
-        if COMMENTS == nil then
-            set_danmaku_visibility(true)
-            local path = mp.get_property("path")
-            init(path)
-        else
-            show_loaded()
-            show_danmaku_func()
-        end
-    else
-        show_message("关闭弹幕", 2)
-        ENABLED = false
-        hide_danmaku_func()
-    end
-
-    toggle_danmaku_switch(value)
+    set_danmaku_display_state(value == "on")
 end)
 
 -- 注册函数给 uosc 按钮使用
 mp.register_script_message("search-anime-event", function(query)
+    clear_manual_search_cache()
     record_search_history(query)
     perform_cancel_active_request()
-    if uosc_available then
-        mp.commandv("script-message-to", "uosc", "close-menu", "menu_danmaku")
-    end
-    local name, class = query:match("^(.-)%s*|%s*(.-)%s*$")
-    if name and class then
-        query_extra(name, class)
-        return
-    end
     local filter_note = nil
     local search_name = query
     local at_pos = query:find("@[^@]*$")
@@ -1815,26 +2066,59 @@ mp.register_script_message("search-anime-event", function(query)
         filter_note = query:sub(at_pos+1):gsub("^%s*(.-)%s*$", "%1")
         if filter_note == "" then filter_note = nil end
     end
-    get_animes(search_name, filter_note)
+    -- 旧后缀仍可将外部影视搜索限制在单一分类；不带后缀时会搜索全部分类。
+    local legacy_class = nil
+    local name, class = search_name:match("^(.-)%s*|%s*(.-)%s*$")
+    if name and ({ ds = true, dy = true, dm = true })[class:lower()] then
+        search_name = name:gsub("%s+$", "")
+        legacy_class = class
+    end
+
+    -- 外部影视分类异步加载完成后，再启动弹弹 Play 搜索，避免阻塞 mpv 菜单事件。
+    search_generation = search_generation + 1
+    local current_generation = search_generation
+
+    -- 搜索期间保持 uosc 菜单可见，用菜单内的 spinner 表示等待状态。
+    -- 不再通过 OSD 提示，也不关闭用户当前的搜索界面。
+    if uosc_available then
+        update_menu_uosc(
+            "menu_anime",
+            "在此处输入视频名称",
+            "搜索中...",
+            "使用enter或ctrl+enter进行搜索",
+            { "script-message-to", mp.get_script_name(), "search-anime-event" },
+            search_name,
+            "spinner",
+            { "script-message-to", mp.get_script_name(), "cancel-active-request", "menu_anime" }
+        )
+    end
+
+    search_anime_background(search_name, function(items)
+        if current_generation ~= search_generation then return end
+        show_anime_search_results(search_name, items)
+    end, legacy_class, filter_note)
 end)
 
 mp.register_script_message("search-episodes-event", function(animeTitle, bangumiId, api_server)
+    AUTO_MATCHING = false
     perform_cancel_active_request()
-    if uosc_available then
-        mp.commandv("script-message-to", "uosc", "close-menu", "menu_anime")
-    end
-
     get_episodes(animeTitle, bangumiId, api_server)
 end)
 
 mp.register_script_message("load-danmaku", function(animeTitle, episodeTitle, episodeId, api_server)
+    local is_auto = AUTO_MATCHING == true
+    AUTO_MATCHING = false
     ENABLED = true
     DANMAKU.anime = animeTitle
     DANMAKU.episode = episodeTitle
     set_episode_id(episodeId, true, api_server)
+    if not is_auto then
+        show_manual_source_added_menu("menu_episodes", animeTitle, episodeTitle)
+    end
 end)
 
 mp.register_script_message("add-source-event", function(query)
+    AUTO_MATCHING = false
     if uosc_available then
         mp.commandv("script-message-to", "uosc", "close-menu", "menu_source")
     end
@@ -1857,6 +2141,12 @@ mp.register_script_message("open_content_danmaku_menu", function()
 end)
 
 mp.register_script_message("open-latest-menu-anime", function ()
+    -- 自动匹配直接打开剧集列表时没有经过搜索菜单，latest_menu_anime 可能
+    -- 仍是空字符串。此时不能再把它传给 uosc，否则菜单会因参数无效而中断。
+    if type(latest_menu_anime) ~= "string" or latest_menu_anime == "" then
+        mp.commandv("script-message", "open_search_danmaku_menu")
+        return
+    end
     if uosc_available then
         mp.commandv("script-message-to", "uosc", "open-menu", latest_menu_anime)
     elseif input_loaded then
@@ -1943,42 +2233,27 @@ mp.register_script_message('setup-danmaku-source', function(json)
             remove_source_from_history(event.value)
             mp.commandv("script-message-to", "uosc", "close-menu", "menu_source")
             open_add_menu()
-            load_danmaku(true)
+            load_danmaku(true, nil, true)
         end
 
         if event.action == "block" then
-            DANMAKU.sources[event.value]["blocked"] = true
-            add_source_to_history(event.value, DANMAKU.sources[event.value])
+            local source = DANMAKU.sources[event.value]
+            source["blocked"] = true
+            add_source_to_history(event.value, source)
             mp.commandv("script-message-to", "uosc", "close-menu", "menu_source")
             open_add_menu()
-            load_danmaku(true)
+            load_danmaku(true, nil, true)
         end
 
         if event.action == "unblock" then
-            DANMAKU.sources[event.value]["blocked"] = false
-            add_source_to_history(event.value, DANMAKU.sources[event.value])
+            local source = DANMAKU.sources[event.value]
+            source["blocked"] = false
+            add_source_to_history(event.value, source)
             mp.commandv("script-message-to", "uosc", "close-menu", "menu_source")
             open_add_menu()
-            load_danmaku(true)
+            load_danmaku(true, nil, true)
         end
     end
-end)
-
-mp.register_script_message('setup-danmaku-search-history', function(json)
-    -- 搜索菜单事件回调：条目激活复用原有搜索流程，删除操作移除单条历史
-    local event = utils.parse_json(json)
-    if event == nil or event.type ~= 'activate' then return end
-
-    if event.action == 'delete' then
-        if remove_search_history(event.value) then
-            -- 原地刷新菜单，保持菜单打开以便连续删除
-            local json_props = utils.format_json(build_search_menu_props())
-            mp.commandv("script-message-to", "uosc", "update-menu", json_props)
-        end
-        return
-    end
-
-    mp.commandv("script-message-to", mp.get_script_name(), "search-anime-event", event.value)
 end)
 
 mp.register_script_message("setup-source-delay", function(query, text)
@@ -2018,7 +2293,7 @@ mp.register_script_message('handle-danmaku-content-action', function(json)
             DANMAKU.sources[d.source]["blocked"] = true
             add_source_to_history(d.source, DANMAKU.sources[d.source])
             mp.commandv("script-message-to", "uosc", "close-menu", "menu_content")
-            load_danmaku(true)
+            load_danmaku(true, nil, true)
         elseif event.action == "adjust_delay" then
             -- 打开以该弹幕时间为起点的延迟菜单（该延迟将作用于该时间点及之后的弹幕），仅针对该条弹幕的 source
             mp.commandv("script-message", "open_content_delay_menu", d.source, tostring(d.start_time))
@@ -2103,4 +2378,3 @@ mp.register_script_message("blacklist-deal", function(payload, arg, extra)
     if message then show_message("[弹幕屏蔽规则] " .. message, ok and 2 or 3) end
     if ok then mp.add_timeout(0.05, open_blacklist_menu) end
 end)
-
