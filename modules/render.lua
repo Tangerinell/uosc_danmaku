@@ -8,6 +8,17 @@ local time_pos_observer_active = false
 local overlay_low = mp.create_osd_overlay('ass-events')
 local overlay_high = mp.create_osd_overlay('ass-events')
 
+local function danmaku_is_visible()
+    -- 主脚本初始化完成后使用共享属性；初始化早期则安全回退到历史状态。
+    if DANMAKU_SWITCH_ON then
+        return mp.get_property_bool(DANMAKU_SWITCH_ON, false)
+    end
+    if type(get_danmaku_visibility) == "function" then
+        return get_danmaku_visibility()
+    end
+    return false
+end
+
 local function realtime_position_text(event, pos, displayarea)
     if not event.move then
         local _, current_y = unpack(event.pos)
@@ -155,28 +166,149 @@ local function stop_time_observer()
     end
 end
 
-function render_danmaku(from_menu, no_osd)
-    if ENABLED and (from_menu or get_danmaku_visibility()) then
+function render_danmaku(from_menu, no_osd, manual_refresh)
+    -- 自动匹配得到的结果不因内部 from_menu 标记而强制显示；显示状态由开关控制。
+    -- 手动菜单操作仍可在关闭持久化开关时主动显示结果。
+    local manual_display = from_menu and not AUTO_MATCHING and danmaku_is_visible()
+    local blocked_only = AUTO_MATCHING and not manual_refresh and
+        type(all_danmaku_sources_blocked) == "function" and all_danmaku_sources_blocked()
+    if blocked_only and type(COMMENTS) == "table" and #COMMENTS == 0 then
+        -- 屏蔽全部已记录源是用户选择，不应留下失败提示或改变显示开关。
+        hide_danmaku_func(true)
+        show_message("")
+        return
+    end
+    local auto_refresh = AUTO_MATCHING and not manual_refresh and not blocked_only
+    local hidden_auto_match = auto_refresh and not danmaku_is_visible()
+    local empty_auto_match = auto_refresh and type(COMMENTS) == "table" and #COMMENTS == 0
+    local hidden_loaded = not danmaku_is_visible() and
+        type(COMMENTS) == "table" and #COMMENTS > 0
+    if empty_auto_match then
+        -- 自动流程即使把空响应转换成了空事件表，也不能显示成“加载成功 0 条”；
+        -- 统一给出未匹配提示，并保持弹幕显示开关原来的状态。
+        show_message("自动匹配未找到弹幕", 3)
+        hide_danmaku_func(true)
+        return
+    end
+    if ENABLED and (manual_display or danmaku_is_visible()) then
         if not no_osd then
             show_loaded(true)
         end
         toggle_danmaku_switch("on")
         show_danmaku_func()
     else
-        show_message("")
+        -- 弹幕显示关闭时仍保留自动匹配的结果状态，避免 render 的清屏操作
+        -- 把“加载中”后的最终结果一并擦掉。弹幕内容为空则明确提示未匹配。
+        if hidden_auto_match and type(COMMENTS) == "table" then
+            if #COMMENTS > 0 then
+                if DANMAKU.anime and DANMAKU.episode then
+                    show_message("匹配内容：" .. DANMAKU.anime .. "-" .. DANMAKU.episode ..
+                        "\\N弹幕已准备好，共计" .. #COMMENTS .. "条弹幕", 3)
+                else
+                    show_message("弹幕已准备好，共计" .. #COMMENTS .. "条弹幕", 3)
+                end
+            else
+                show_message("自动匹配未找到弹幕", 3)
+            end
+        elseif hidden_loaded then
+            show_message("弹幕已准备好，共计" .. #COMMENTS .. "条弹幕", 3)
+        else
+            show_message("")
+        end
         hide_danmaku_func()
     end
 end
 
-local function filter_state(label, name)
-    local filters = mp.get_property_native("vf")
-    for _, filter in pairs(filters) do
-        if filter.label == label or filter.name == name
-        or filter.params[name] ~= nil then
-            return true
+local function existing_fps_filter(filters)
+    for _, filter in ipairs(filters) do
+        if filter.label == "danmaku" or filter.name == "fps" or (filter.params and filter.params.fps) then
+            return filter
         end
     end
-    return false
+end
+
+local function set_video_filters(filters)
+    local ok, err = mp.set_property_native("vf", filters)
+    if not ok then
+        msg.warn("无法更新弹幕视频滤镜：" .. tostring(err))
+    end
+end
+
+local function remove_danmaku_filters()
+    local filters = mp.get_property_native("vf", {})
+    local changed = false
+    for i = #filters, 1, -1 do
+        local label = filters[i].label
+        if label == "danmaku" then
+            table.remove(filters, i)
+            changed = true
+        end
+    end
+    if changed then
+        set_video_filters(filters)
+    end
+end
+
+local dolby_vision_seen = false
+
+local function enable_danmaku_fps()
+    if not options.vf_fps then return end
+
+    local track = mp.get_property_native('current-tracks/video')
+    if not track or track.image or track.albumart then return end
+
+    local display_fps = mp.get_property_number('display-fps')
+    local video_fps = mp.get_property_number('container-fps')
+    if (display_fps and display_fps < 58) or (video_fps and video_fps > 58) then return end
+
+    if not options.vf_fps_dolby_vision then
+        local matrix = mp.get_property('video-out-params/colormatrix')
+        dolby_vision_seen = dolby_vision_seen or matrix == 'dolbyvision' or
+            track["dolby-vision-profile"] ~= nil
+        if dolby_vision_seen then
+            remove_danmaku_filters()
+            return
+        end
+        -- 原盘可能要等到首帧才能识别 Dolby Vision。
+        if not matrix then return end
+    end
+
+    local filters = mp.get_property_native("vf", {})
+    if existing_fps_filter(filters) then return end
+
+    filters[#filters + 1] = {
+        name = "fps", label = "danmaku", enabled = true, params = {fps = tostring(options.fps)},
+    }
+    set_video_filters(filters)
+end
+
+local file_loaded = false
+
+if options.vf_fps then
+    mp.register_event('file-loaded', function()
+        file_loaded = true
+        -- 保留模式在启播时准备滤镜，避免弹幕出现时重建视频滤镜链。
+        if options.vf_fps_keep then
+            enable_danmaku_fps()
+        end
+    end)
+
+    if not options.vf_fps_dolby_vision then
+        mp.observe_property('video-out-params/colormatrix', 'string', function(_, matrix)
+            if not file_loaded or not matrix then return end
+
+            if matrix == 'dolbyvision' then
+                dolby_vision_seen = true
+                remove_danmaku_filters()
+                return
+            end
+
+            local visible = HAS_DANMAKU and mp.get_property_bool(HAS_DANMAKU, false)
+            if options.vf_fps_keep or visible then
+                enable_danmaku_fps()
+            end
+        end)
+    end
 end
 
 function show_danmaku_func()
@@ -186,26 +318,22 @@ function show_danmaku_func()
     if not pause then
         start_time_observer()
     end
-    if options.vf_fps then
-        local display_fps = mp.get_property_number('display-fps')
-        local video_fps = mp.get_property_number('estimated-vf-fps')
-        if (display_fps and display_fps < 58) or (video_fps and video_fps > 58) then
-            return
-        end
-        if not filter_state("danmaku", "fps") then
-            mp.commandv("vf", "append", string.format("@danmaku:fps=fps=%s", options.fps))
-        end
+    if not options.vf_fps_keep then
+        enable_danmaku_fps()
     end
 end
 
-function hide_danmaku_func()
+function hide_danmaku_func(preserve_visibility)
     stop_time_observer()
     mp.set_property_bool(HAS_DANMAKU, false)
-    set_danmaku_visibility(false)
+    if not preserve_visibility then
+        set_danmaku_visibility(false)
+    end
     overlay_low:remove()
     overlay_high:remove()
-    if filter_state("danmaku") then
-        mp.commandv("vf", "remove", "@danmaku")
+    -- 开启 vf_fps_keep 时播放期间保留 fps 滤镜，避免开关弹幕反复重建滤镜链。
+    if not options.vf_fps_keep then
+        remove_danmaku_filters()
     end
 end
 
@@ -238,12 +366,18 @@ mp.observe_property('pause', 'bool', function(_, value)
     if value ~= nil then
         pause = value
     end
-    if ENABLED then
+    local visible = danmaku_is_visible()
+    if ENABLED and visible and COMMENTS ~= nil then
         if pause then
             stop_time_observer()
-        elseif COMMENTS ~= nil then
+        else
             start_time_observer()
         end
+    else
+        -- 隐藏弹幕时不能让 pause 观察器重新启动渲染，也要清掉可能残留的 overlay。
+        stop_time_observer()
+        overlay_low:remove()
+        overlay_high:remove()
     end
 end)
 
@@ -251,20 +385,29 @@ mp.register_event('playback-restart', function(event)
     if event.error then
         return msg.error(event.error)
     end
-    if ENABLED and COMMENTS ~= nil then
+    if ENABLED and danmaku_is_visible() and COMMENTS ~= nil then
         render()
+    else
+        stop_time_observer()
+        overlay_low:remove()
+        overlay_high:remove()
     end
 end)
 
 mp.add_hook("on_unload", 50, function()
+    file_loaded = false
+    dolby_vision_seen = false
+    if type(cancel_auto_matching_requests) == "function" then
+        cancel_auto_matching_requests()
+    end
+    AUTO_MATCHING = false
+    AUTO_MATCHING_STAGE = "idle"
     FALLBACK_TRIGGER, COMMENTS, DELAY = false, nil, 0
     stop_time_observer()
     overlay_low:remove()
     overlay_high:remove()
     mp.set_property_native(DELAY_PROPERTY, 0)
-    if filter_state("danmaku") then
-        mp.commandv("vf", "remove", "@danmaku")
-    end
+    remove_danmaku_filters()
 
     local files_to_remove = {
         file1 = utils.join_path(DANMAKU_PATH, "temp-" .. PID .. ".mp4"),
