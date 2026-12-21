@@ -1,4 +1,11 @@
-VERSION = "2.2.0"
+-- Fork 版本：基于上游 Tony15246/uosc_danmaku master（合并基点 74ade6c，2026-11-25）
+-- 本次合并内容：搜索历史、黑名单菜单、title_replace 规则文件、
+-- 搜索完成统计行、网络流历史加载思路吸收、message_alignment 改名
+-- 附加改动：已移除内置脚本自动更新/检查更新（check-update + modules/update.lua），
+-- 防止检查更新时被上游发行版覆盖本 fork 的修改；更新请手动拉取本仓库。
+-- 合并日期：2026-11-26
+-- 最后更新：2026-11-28
+VERSION = "2.2.0.7"
 
 mp.commandv('script-message', 'uosc_danmaku-version', VERSION)
 
@@ -17,7 +24,6 @@ require("modules/guess")
 require('modules/render')
 require('modules/blacklist')
 require('modules/menu')
-require("modules/update")
 
 require("apis/dandanplay")
 require('apis/extra')
@@ -33,7 +39,35 @@ DANMAKU_PATH = os.getenv("TEMP") or "/tmp/"
 HISTORY_PATH = mp.command_native({"expand-path", options.history_path})
 PID = utils.getpid()
 DANMAKU = {sources = {}, count = 1}
-ENABLED, FALLBACK_TRIGGER, COMMENTS, DELAY = false, false, nil, 0
+ENABLED, AUTO_MATCHING, FALLBACK_TRIGGER, COMMENTS, DELAY = false, false, false, nil, 0
+AUTO_MATCHING_STAGE = "idle"
+
+-- 自动匹配总开关与弹幕显示开关一样写入 history，因而在切换文件或重启
+-- mpv 后仍保持用户最后一次选择。没有历史记录时才使用配置文件默认值。
+local function read_history_boolean(key, default)
+    local history_json = read_file(HISTORY_PATH)
+    local history = history_json and (utils.parse_json(history_json) or {}) or {}
+    if history[key] == nil then
+        history[key] = default == true
+        write_json_file(HISTORY_PATH, history)
+        return default == true
+    end
+    return history[key] == true
+end
+
+function set_auto_matching_visibility(flag)
+    local history_json = read_file(HISTORY_PATH)
+    local history = history_json and (utils.parse_json(history_json) or {}) or {}
+    history.auto_matching = flag == true
+    write_json_file(HISTORY_PATH, history)
+end
+
+-- 自动匹配总开关。它只控制新视频是否进行联网自动搜索，不影响本地 XML 自动加载、
+-- 弹幕显示开关或手动搜索。
+AUTO_MATCHING_SWITCH = read_history_boolean("auto_matching", options.auto_matching ~= false)
+if type(update_auto_matching_button) == "function" then
+    update_auto_matching_button(AUTO_MATCHING_SWITCH)
+end
 DELAY_PROPERTY = string.format("user-data/%s/danmaku-delay", mp.get_script_name())
 mp.set_property_native(DELAY_PROPERTY, 0)
 HAS_DANMAKU = string.format("user-data/%s/has-danmaku", mp.get_script_name())
@@ -71,25 +105,71 @@ PLATFORM = (function()
 end)()
 
 local rebuild_convert_timer = nil
+local auto_retry_path = nil
+local auto_retry_active = false
+local auto_retry_last_title = nil
+local auto_retry_timer = nil
+
+-- 自动搜索正在等待标题/视频属性或已有异步请求时，显示开关切换只恢复提示，
+-- 不应再次调用 init() 发起重复搜索。
+function auto_matching_in_progress()
+    return AUTO_MATCHING and COMMENTS == nil and
+        (AUTO_MATCHING_STAGE == "matching" or AUTO_MATCHING_STAGE == "loading" or
+            auto_retry_active or (type(is_async_running) == "function" and is_async_running()))
+end
+
+function auto_matching_status_text()
+    if AUTO_MATCHING_STAGE == "loading" then
+        return "弹幕加载中..."
+    end
+    return "自动搜索匹配弹幕中..."
+end
+
+-- COMMENTS 可能在一次失败/空结果后被置为空表。只有确实含有弹幕事件时，
+-- 才算当前视频已经完成加载；空表不能阻止重新开启自动匹配后的重试。
+local function has_loaded_comments()
+    return type(COMMENTS) == "table" and #COMMENTS > 0
+end
+
+-- 只有在当前视频确实恢复了弹幕源记录，且记录中的每个源都被用户屏蔽时，
+-- 才视为“主动禁用弹幕源”，不应把空结果报告为自动匹配失败。
+function all_danmaku_sources_blocked()
+    local has_sources = false
+    for _, source in pairs(DANMAKU.sources or {}) do
+        has_sources = true
+        if type(source) ~= "table" or not source.blocked then
+            return false
+        end
+    end
+    return has_sources
+end
+
+-- 自动匹配由独立总开关叠加 auto_load / autoload_for_url 控制，
+-- 与弹幕显示开关相互独立。
+function auto_matching_enabled(path)
+    return AUTO_MATCHING_SWITCH and
+        (options.auto_load or (options.autoload_for_url and is_protocol(path)))
+end
 
 function get_danmaku_visibility()
+    local default_visibility = options.show_danmaku_default == true
     local history_json = read_file(HISTORY_PATH)
     local history
     if history_json ~= nil then
         history = utils.parse_json(history_json) or {}
         local flag = history["show_danmaku"]
         if flag == nil then
-            history["show_danmaku"] = false
+            history["show_danmaku"] = default_visibility
             write_json_file(HISTORY_PATH, history)
         else
-            return flag
+            return flag == true
         end
     else
         history = {}
-        history["show_danmaku"] = false
+        history["show_danmaku"] = default_visibility
         write_json_file(HISTORY_PATH, history)
     end
-    return false
+    return default_visibility
 end
 
 function set_danmaku_visibility(flag)
@@ -102,6 +182,75 @@ function set_danmaku_visibility(flag)
     write_json_file(HISTORY_PATH, history)
 end
 
+-- 脚本启动时就同步全局显示状态，避免网络资源尚未触发 file-loaded 时按钮暂显示为关闭。
+if type(update_danmaku_button) == "function" then
+    update_danmaku_button(get_danmaku_visibility())
+end
+
+-- 自动匹配过程的状态提示不改变弹幕显示状态。
+function show_auto_match_status(text, time)
+    if AUTO_MATCHING and AUTO_MATCHING_STAGE ~= "waiting" then
+        local status = text
+        if AUTO_MATCHING_STAGE == "loading" then
+            status = "弹幕加载中..."
+        end
+        show_message(status, time)
+    end
+end
+
+-- ENABLED 表示脚本仍需处理弹幕，不等同于“弹幕当前可见”。
+-- 自动匹配或已有弹幕时，即使显示开关关闭，也不能阻止后台状态刷新。
+function refresh_danmaku_processing_state()
+    ENABLED = get_danmaku_visibility() or AUTO_MATCHING or COMMENTS ~= nil
+    return ENABLED
+end
+
+-- 统一处理弹幕显示开关，避免快捷键和 uosc 控件各自维护一套状态。
+-- 开启显示时只在自动匹配允许联网时启动网络请求；已有本地 XML 仍会优先加载。
+function set_danmaku_display_state(visible)
+    visible = visible == true
+    local current = get_danmaku_visibility()
+    if current == visible then
+        refresh_danmaku_processing_state()
+        if not visible and auto_matching_in_progress() then
+            show_auto_match_status(auto_matching_status_text(), 30)
+        end
+        return
+    end
+
+    set_danmaku_visibility(visible)
+    toggle_danmaku_switch(visible and "on" or "off")
+
+    if visible then
+        refresh_danmaku_processing_state()
+        if not has_loaded_comments() then
+            local path = mp.get_property("path")
+            local allow_network = auto_matching_enabled(path)
+            local loading = auto_matching_in_progress()
+            if loading and AUTO_MATCHING_STAGE ~= "waiting" then
+                show_message(auto_matching_status_text(), 30)
+            else
+                show_message("打开弹幕", 2)
+            end
+            if not loading then
+                init(path, allow_network)
+            end
+        else
+            show_message("打开弹幕", 2)
+            show_loaded()
+            show_danmaku_func()
+        end
+    else
+        refresh_danmaku_processing_state()
+        hide_danmaku_func(true)
+        if auto_matching_in_progress() and AUTO_MATCHING_STAGE ~= "waiting" then
+            show_message("关闭弹幕\\N" .. auto_matching_status_text(), 30)
+        else
+            show_message("关闭弹幕", 2)
+        end
+    end
+end
+
 function set_danmaku_button()
     if get_danmaku_visibility() then
         toggle_danmaku_switch("on")
@@ -109,7 +258,7 @@ function set_danmaku_button()
 end
 
 function show_loaded(init)
-    if not COMMENTS then
+    if not has_loaded_comments() then
         show_message("comments无数据", 3)
         msg.error("comments无数据")
         return
@@ -269,7 +418,11 @@ local function set_danmaku_delay(dly, time, specific_source)
     end
 
     if ENABLED and COMMENTS ~= nil then
-        render()
+        if get_danmaku_visibility() then
+            render()
+        else
+            hide_danmaku_func(true)
+        end
     end
 
     -- 防抖：批量重建 ASS 事件并渲染，避免频繁变更导致重复重建
@@ -281,7 +434,11 @@ local function set_danmaku_delay(dly, time, specific_source)
         if convert_danmaku_to_ass_events then
             convert_danmaku_to_ass_events(true)
         end
-        render()
+        if ENABLED and COMMENTS ~= nil and get_danmaku_visibility() then
+            render()
+        elseif ENABLED and COMMENTS ~= nil then
+            hide_danmaku_func(true)
+        end
         rebuild_convert_timer = nil
     end)
 
@@ -317,6 +474,66 @@ local function clear_source()
 
     show_message("已重置当前视频所有弹幕源更改", 3)
     msg.verbose("已重置当前视频所有弹幕源更改")
+end
+
+-- 计算当前视频在历史记录中使用的目录 key。
+-- 必须与 write_history 的目录计算保持一致，否则会误判“没有匹配历史”。
+function get_history_directory(path)
+    path = path or mp.get_property("path")
+    if not path then return nil end
+    local dir = get_parent_directory(path)
+    if is_protocol(path) then
+        local title, season_num, episode_num = parse_title()
+        if title and episode_num then
+            if season_num then
+                dir = title .. " Season" .. season_num
+            else
+                dir = title
+            end
+        end
+    end
+    return dir
+end
+
+-- 当前视频所在目录是否已经存在匹配历史。
+function has_folder_history(path)
+    local dir = get_history_directory(path)
+    if not dir then return false end
+    local history_json = read_file(HISTORY_PATH)
+    if not history_json then return false end
+    local history = utils.parse_json(history_json) or {}
+    return history[dir] ~= nil
+end
+
+-- 自动匹配时，标题没有明确集数且目录没有匹配历史，才需要用户确认集数。
+function auto_match_episode_unknown()
+    if not AUTO_MATCHING then return false end
+    local _, _, episode_num = parse_title()
+    if episode_num then return false end
+    return not has_folder_history()
+end
+
+function get_auto_match_ambiguous_action()
+    local action = tostring(options.auto_match_ambiguous_action or "skip"):lower()
+    if action == "menu" or action == "first" then
+        return action
+    end
+    return "skip"
+end
+
+-- 自动匹配到剧集但无法确定集数时的统一结束提示。
+function finish_auto_match_ambiguous()
+    if not AUTO_MATCHING then return end
+    FALLBACK_TRIGGER = true
+    AUTO_MATCHING_STAGE = "failed"
+    show_message("无法确定集数，请手动选择剧集", 3)
+    msg.info("自动匹配到剧集但无法确定集数，已跳过加载")
+end
+
+-- 进入“手动选集”状态，后续菜单操作按手动流程处理。
+function enter_auto_match_episode_menu()
+    AUTO_MATCHING = false
+    AUTO_MATCHING_STAGE = "idle"
 end
 
 function write_history(episodeid, api_server)
@@ -461,13 +678,11 @@ function read_danmaku_source_record(path)
                 delay_segments = nil
             end
 
-            local existing = DANMAKU.sources[source]
             DANMAKU.sources[source] = {
                 from = from,
                 blocked = blocked,
                 delay_segments = delay_segments,
                 from_history = true,
-                data = existing and existing.data,
             }
         end
     else
@@ -492,17 +707,14 @@ function read_danmaku_source_record(path)
                 }
             end
 
-            local existing = DANMAKU.sources[source]
             DANMAKU.sources[source] = {
                 from = from or "user_custom",
                 blocked = blocked,
                 delay_segments = delay_segments,
                 from_history = true,
-                data = existing and existing.data,
             }
 
             upgraded_sources[source] = shallow_copy(DANMAKU.sources[source])
-            upgraded_sources[source].data = nil
         end
 
         if next(upgraded_sources) then
@@ -635,25 +847,57 @@ function save_danmaku(not_forced)
 end
 
 -- 加载弹幕
-function load_danmaku(from_menu, no_osd)
-    if not ENABLED then return end
+function load_danmaku(from_menu, no_osd, manual_refresh)
+    local manual_load = from_menu and not AUTO_MATCHING
     convert_danmaku_to_ass_events()
-    render_danmaku(from_menu, no_osd)
+    if AUTO_MATCHING and not manual_refresh and type(COMMENTS) == "table" then
+        AUTO_MATCHING_STAGE = #COMMENTS > 0 and "ready" or "failed"
+    end
+    -- 部分站点会在请求成功但没有弹幕时直接调用 load_danmaku，未经过
+    -- dandanplay 的统一响应处理；自动流程在这里补上统一的未匹配提示。
+    if AUTO_MATCHING and not manual_refresh and type(COMMENTS) == "table" and #COMMENTS == 0 then
+        mp.commandv("script-message", "auto_load_fallback")
+    end
+    render_danmaku(from_menu, no_osd, manual_refresh)
+
+    -- 多个手动源并行加载时，先让当前源的“已准备好”提示完整显示；
+    -- 提示结束后若仍有其他异步请求，再恢复“弹幕加载中...”状态。
+    if manual_load and not no_osd and type(is_async_running) == "function" and is_async_running() then
+        mp.add_timeout(3.05, function()
+            if not AUTO_MATCHING and is_async_running() then
+                show_message("弹幕加载中...", 30)
+            end
+        end)
+    end
 end
 
 function load_danmaku_for_url(path)
+    local function report_auto_failure(success)
+        if not success and AUTO_MATCHING then
+            mp.commandv("script-message", "auto_load_fallback")
+        end
+    end
+
     if path:find('bilibili.com') or path:find('bilivideo.c[nom]+') then
-        load_danmaku_for_bilibili(path)
+        if AUTO_MATCHING then
+            AUTO_MATCHING_STAGE = "loading"
+            show_auto_match_status("弹幕加载中...", 30)
+        end
+        load_danmaku_for_bilibili(path, report_auto_failure)
         return
     end
 
     if path:find('bahamut.akamaized.net') then
-        load_danmaku_for_bahamut(path)
+        if AUTO_MATCHING then
+            AUTO_MATCHING_STAGE = "loading"
+            show_auto_match_status("弹幕加载中...", 30)
+        end
+        load_danmaku_for_bahamut(path, report_auto_failure)
         return
     end
 
     local title, season_num, episod_num = parse_title()
-    local filename = url_decode(mp.get_property("media-title"))
+    local filename = url_decode(mp.get_property("media-title")) or title
     local episod_number = nil
     if title and episod_num then
         if season_num then
@@ -668,6 +912,130 @@ function load_danmaku_for_url(path)
     end
     get_danmaku_with_hash(filename, path)
     addon_danmaku()
+end
+
+local function cancel_auto_match_retry()
+    if auto_retry_timer then
+        auto_retry_timer:kill()
+        auto_retry_timer = nil
+    end
+end
+
+-- 播放属性可能在 file-loaded 之后才到达，延迟到标题和视频属性可用后再统一搜索。
+-- 不区分本地文件、网络资源或任何协议。
+local function schedule_auto_match_retry(path, force_start)
+    cancel_auto_match_retry()
+    local attempts = 0
+
+    local function retry()
+        auto_retry_timer = nil
+        if not auto_retry_active or auto_retry_path ~= path then return end
+        if mp.get_property("path") ~= path or has_loaded_comments() or not auto_matching_enabled(path) then
+            auto_retry_active = false
+            return
+        end
+
+        local title = parse_title()
+        local video = mp.get_property_native("current-tracks/video")
+        if not title or title == "" or not video or video["image"] or video["albumart"] then
+            attempts = attempts + 1
+            if attempts < 20 then
+                auto_retry_timer = mp.add_timeout(0.5, retry)
+            end
+            return
+        end
+
+        -- 重新开启开关是用户明确要求重新检测当前视频。此时不应被
+        -- 关闭期间遗留的异步请求卡住；正常的 file-loaded 重试仍等待
+        -- 当前请求完成，避免同一视频在初始化阶段重复发起搜索。
+        if is_async_running() and not force_start then
+            attempts = attempts + 1
+            if attempts < 20 then
+                auto_retry_timer = mp.add_timeout(0.5, retry)
+            end
+            return
+        end
+
+        auto_retry_active = false
+        ENABLED = true
+        init(path)
+    end
+
+    auto_retry_timer = mp.add_timeout(0.5, retry)
+end
+
+-- 开关重新开启时，对当前无弹幕的视频复用 file-loaded 使用的自动入口。
+-- 用户手动打开弹幕时只在自动匹配开关开启时进行联网搜索。
+local function start_auto_matching_for_current_file()
+    local path = mp.get_property("path")
+    -- 只有已经成功解析出弹幕时才跳过；空表表示上一次匹配无结果，
+    -- 重新开启自动匹配时仍应允许重试。
+    if not path or has_loaded_comments() or not auto_matching_enabled(path) then
+        return false
+    end
+
+    AUTO_MATCHING = true
+    AUTO_MATCHING_STAGE = "matching"
+    ENABLED = true
+    FALLBACK_TRIGGER = false
+    auto_retry_path = path
+    auto_retry_last_title = mp.get_property("media-title")
+    local title = parse_title()
+    local video = mp.get_property_native("current-tracks/video")
+    local ready = title and title ~= "" and video and not video["image"] and
+        not video["albumart"]
+
+    if ready then
+        -- 当前视频已经具备匹配所需属性，立即复用自动匹配入口。
+        -- 这里不检查全局异步计数：旧请求不能阻止这次开关重新开启后的检测。
+        auto_retry_active = false
+        init(path)
+    else
+        AUTO_MATCHING_STAGE = "waiting"
+        auto_retry_active = true
+        schedule_auto_match_retry(path, true)
+        show_message("自动匹配已开启", 2)
+    end
+    return true
+end
+
+local function set_auto_matching_switch(enabled)
+    enabled = enabled == true
+    if AUTO_MATCHING_SWITCH == enabled then
+        if type(update_auto_matching_button) == "function" then
+            update_auto_matching_button(enabled)
+        end
+        refresh_danmaku_processing_state()
+        return
+    end
+
+    AUTO_MATCHING_SWITCH = enabled
+    set_auto_matching_visibility(enabled)
+
+    if type(update_auto_matching_button) == "function" then
+        update_auto_matching_button(enabled)
+    end
+
+    if enabled then
+        local started = start_auto_matching_for_current_file()
+        if not started then
+            show_message("自动匹配已开启", 2)
+        end
+    else
+        -- 关闭总开关后立即中断自动搜索、剧集详情和弹幕获取请求；
+        -- 尚未执行的重试也一并取消，手动搜索请求不会被登记在此处。
+        if type(cancel_auto_matching_requests) == "function" then
+            cancel_auto_matching_requests()
+        end
+        cancel_auto_match_retry()
+        auto_retry_active = false
+        auto_retry_path = nil
+        auto_retry_last_title = nil
+        AUTO_MATCHING = false
+        AUTO_MATCHING_STAGE = "idle"
+        show_message("自动匹配已关闭", 2)
+    end
+    refresh_danmaku_processing_state()
 end
 
 -- 自动加载上次匹配的弹幕
@@ -714,7 +1082,8 @@ function auto_load_danmaku(path, dir, filename, number)
                     elseif history_extra then
                         local episodenum = history_extra.episodenum + x
                         get_details(history_extra.class, history_extra.id, history_extra.site,
-                            history_extra.title, history_extra.year, history_extra.number, episodenum)
+                            history_extra.title, history_extra.year, history_extra.number, episodenum,
+                            AUTO_MATCHING)
                     end
                 else
                     get_danmaku_with_hash(filename, path)
@@ -728,22 +1097,27 @@ function auto_load_danmaku(path, dir, filename, number)
     end
 end
 
-function init(path)
+function init(path, allow_network)
     if not path then return end
-    read_danmaku_source_record(path)
+    if allow_network == nil then allow_network = true end
     local dir = get_parent_directory(path)
     local filename = mp.get_property('filename/no-ext')
     local video = mp.get_property_native("current-tracks/video")
-    local duration = mp.get_property_number("duration", 0)
-    if not video or video["image"] or video["albumart"] or duration < 60 then
+    if not video or video["image"] or video["albumart"] then
         msg.info("不支持的播放内容（非视频）")
         return
+    end
+    if load_saved_danmaku(path, filename) then return end
+    if not allow_network then return end
+    if AUTO_MATCHING then
+        AUTO_MATCHING_STAGE = "matching"
+        show_auto_match_status("自动搜索匹配弹幕中...", 30)
     end
     if is_protocol(path) then
         load_danmaku_for_url(path)
     end
-    if dir and filename then
-        local danmaku_xml = utils.join_path(dir, filename .. ".xml")
+    if dir and filename and not is_iso_media(path) then
+        local danmaku_xml = get_save_danmaku_output(path, filename)
         if file_exists(danmaku_xml) then
             add_danmaku_source_local(danmaku_xml, true)
         else
@@ -753,51 +1127,127 @@ function init(path)
     end
 end
 
+local pending_saved_danmaku_path
+local saved_danmaku_timer
+
+mp.register_event("playback-restart", function()
+    local path = pending_saved_danmaku_path
+    if not path then return end
+
+    pending_saved_danmaku_path = nil
+    -- 给启播时的视频输出和滤镜配置留出时间，再读取和转换本地缓存。
+    saved_danmaku_timer = mp.add_timeout(1, function()
+        saved_danmaku_timer = nil
+        if mp.get_property("path") ~= path or has_loaded_comments() then return end
+
+        if not load_saved_danmaku(path, mp.get_property("filename/no-ext")) then
+            start_auto_matching_for_current_file()
+        end
+    end)
+end)
+
+mp.add_hook("on_unload", 40, function()
+    pending_saved_danmaku_path = nil
+    if saved_danmaku_timer then
+        saved_danmaku_timer:kill()
+        saved_danmaku_timer = nil
+    end
+end)
+
 mp.register_event("file-loaded", function()
     local path = mp.get_property("path")
     local dir = get_parent_directory(path)
     local filename = mp.get_property('filename/no-ext')
     local video = mp.get_property_native("current-tracks/video")
-    local duration = mp.get_property_number("duration", 0)
+    local fps = mp.get_property_number("container-fps", 0)
+    local saved_visibility = get_danmaku_visibility()
+    local should_auto_match = auto_matching_enabled(path)
 
-    -- 先读取历史源，确保不满足自动加载条件时仍可手动使用。
+    -- 开关状态是全局持久化设置，不随视频切换或 mpv 重启恢复为默认值。
+    -- ENABLED 仅表示脚本允许继续加载/处理弹幕；是否显示由 saved_visibility 决定。
+    ENABLED = saved_visibility or should_auto_match
+    AUTO_MATCHING = should_auto_match
+    AUTO_MATCHING_STAGE = should_auto_match and "matching" or "idle"
+    toggle_danmaku_switch(saved_visibility and "on" or "off")
+
+    cancel_auto_match_retry()
+    auto_retry_active = false
+    auto_retry_path = nil
+    auto_retry_last_title = nil
+    if should_auto_match then
+        auto_retry_path = path
+        auto_retry_active = true
+        auto_retry_last_title = mp.get_property("media-title")
+        if not parse_title() or not video or video["image"] or video["albumart"] or fps < 23 then
+            AUTO_MATCHING_STAGE = "waiting"
+            schedule_auto_match_retry(path)
+        end
+    end
+
+    -- 先恢复历史源记录；本地 XML 优先于联网匹配，帧率只用于决定联网时机。
     read_danmaku_source_record(path)
 
-    -- 网络流在 file-loaded 时的 container-fps 可能尚未就绪。
-    if not video or video["image"] or video["albumart"] or duration < 60 then
+    -- 纯音频（无视频轨或仅封面）不加载弹幕
+    if not video or video["image"] or video["albumart"] then
         return
     end
 
-    if not get_danmaku_visibility() then
+    -- 本地 XML 查找不受自动匹配总开关影响；开关只控制后续联网搜索。
+    -- 普通文件查同目录或指定目录，ISO、光盘和 URL 按保存目录查找。
+    if find_saved_danmaku(path, filename) then
+        cancel_auto_match_retry()
+        auto_retry_active = false
+        pending_saved_danmaku_path = path
+        return
+    end
+
+    -- 帧率未就绪时联网匹配由上方调度 waiting 重试，这里直接结束本轮。
+    if fps < 23 then
+        return
+    end
+
+    if not should_auto_match then
         return
     end
 
     if options.autoload_for_url and is_protocol(path) then
         ENABLED = true
+        show_auto_match_status("自动搜索匹配弹幕中...", 30)
         load_danmaku_for_url(path)
     end
 
     if filename == nil or dir == nil then
-        return
-    end
-    local danmaku_xml = utils.join_path(dir, filename .. ".xml")
-    if options.autoload_local_danmaku then
-        if file_exists(danmaku_xml) then
+        -- 没有普通文件目录时仍进入同一个自动标题匹配入口。
+        -- 若前面的加载分支已经启动请求，避免重复触发。
+        if should_auto_match and not is_async_running() then
             ENABLED = true
-            add_danmaku_source_local(danmaku_xml)
-            return
+            show_auto_match_status("自动搜索匹配弹幕中...", 30)
+            init(path)
         end
+        return
     end
-
-    if options.auto_load then
+    if should_auto_match then
         ENABLED = true
-        auto_load_danmaku(path, dir, filename)
-        addon_danmaku(dir, false)
+        if options.auto_load then
+            show_auto_match_status("自动搜索匹配弹幕中...", 30)
+            auto_load_danmaku(path, dir, filename)
+            addon_danmaku(dir, false)
+        else
+            show_auto_match_status("自动搜索匹配弹幕中...", 30)
+            init(path)
+        end
         return
     end
 
-    if ENABLED and COMMENTS == nil and not is_async_running() then
-        init(path)
+    -- 本地 XML 已在联网搜索前独立处理；自动匹配关闭时到此结束，
+    -- 不会因为弹幕显示开关或本地缓存加载而发起网络搜索。
+end)
+
+mp.observe_property("media-title", "string", function(_, value)
+    if not auto_retry_active or value == auto_retry_last_title then return end
+    auto_retry_last_title = value
+    if value and value ~= "" then
+        schedule_auto_match_retry(auto_retry_path)
     end
 end)
 
@@ -808,6 +1258,11 @@ end)
 mp.add_key_binding(options.show_danmaku_keyboard_key, "show_danmaku_keyboard", function()
     mp.commandv("script-message", "show_danmaku_keyboard")
 end)
+if options.auto_matching_keyboard_key and options.auto_matching_keyboard_key ~= "" then
+    mp.add_key_binding(options.auto_matching_keyboard_key, "toggle_auto_matching", function()
+        mp.commandv("script-message", "toggle-auto-matching")
+    end)
+end
 
 -------------- 事件注册 --------------
 mp.register_script_message("danmaku-delay", function(...)
@@ -828,35 +1283,32 @@ mp.register_script_message("danmaku-delay", function(...)
 end)
 
 mp.register_script_message("show_danmaku_keyboard", function()
-    ENABLED = not ENABLED
-    if ENABLED then
-        toggle_danmaku_switch("on")
+    set_danmaku_display_state(not get_danmaku_visibility())
+end)
 
-        if COMMENTS == nil then
-            show_message("加载弹幕初始化...", 3)
-            set_danmaku_visibility(true)
-            local path = mp.get_property("path")
-            init(path)
-        else
-            show_loaded()
-            show_danmaku_func()
-        end
-    else
-        show_message("关闭弹幕", 2)
-        toggle_danmaku_switch("off")
-        hide_danmaku_func()
-    end
+mp.register_script_message("toggle-auto-matching", function()
+    set_auto_matching_switch(not AUTO_MATCHING_SWITCH)
 end)
 
 mp.register_script_message("auto_load_fallback", function()
-    if not FALLBACK_TRIGGER and options.auto_fallback_search and COMMENTS == nil then
+    if has_loaded_comments() or FALLBACK_TRIGGER then return end
+
+    -- 所有源都被用户屏蔽时，空列表是预期状态，不显示“未匹配到弹幕”。
+    if AUTO_MATCHING and all_danmaku_sources_blocked() then
         FALLBACK_TRIGGER = true
-        msg.info("自动加载弹幕失败，自动弹出搜索框")
-        mp.commandv("script-message", "open_search_danmaku_menu")
+        AUTO_MATCHING_STAGE = "failed"
+        return
     end
+
+    -- 所有自动匹配路径最终失败时统一提示一次；手动搜索不会触发此消息。
+    FALLBACK_TRIGGER = true
+    if AUTO_MATCHING then
+        AUTO_MATCHING_STAGE = "failed"
+    end
+    show_message("自动匹配未找到弹幕", 3)
+    msg.info("自动加载弹幕失败")
 end)
 
-mp.register_script_message("check-update", check_for_update)
 mp.register_script_message("clear-source", clear_source)
 mp.register_script_message("immediately_save_danmaku", save_danmaku)
 mp.register_script_message("open_source_delay_menu", open_delay_menu)
