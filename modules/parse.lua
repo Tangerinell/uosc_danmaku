@@ -60,7 +60,7 @@ local blacklist_patterns = nil
 
 function get_blacklist_path()
     local path = options and options.blacklist_path
-    -- 未指定（空/纯空白）时返回 nil —— nil 即“未配置”：
+    -- 未指定（空/纯空白）时返回 nil —— nil 即“未配置”
     if type(path) ~= "string" or path:match("^%s*$") then return nil end
     local ok, expanded = pcall(mp.command_native, { "expand-path", path })
     if not ok or type(expanded) ~= "string" or expanded == "" then return nil end
@@ -94,6 +94,7 @@ function get_blacklist_patterns(force)
                 -- [{"type":0,"filter":"开门","opened":true,"id":15628936}
                 -- ,{"type":0,"filter":"tony","opened":true,"id":15628939}
                 -- ,{"type":1,"filter":"0+.1","opened":true,"id":15628951}]
+                if content:sub(1, 3) == "\239\187\191" then content = content:sub(4) end
                 local data = utils.parse_json(content)
                 if type(data) == "table" then
                     for _, e in ipairs(data) do
