@@ -495,7 +495,10 @@ local function show_anime_search_results(query, items)
             result_items,
             "使用enter或ctrl+enter进行搜索",
             menu_cmd,
-            query
+            query,
+            nil,
+            nil,
+            true
         )
         if manual_search_cache and manual_search_cache_path == current_manual_search_cache_path() then
             manual_search_cache = latest_menu_anime
@@ -634,7 +637,7 @@ function get_episodes(animeTitle, bangumiId, api_server)
     active_request_type = menu_type
 end
 
-function update_menu_uosc(menu_type, menu_title, menu_item, menu_footnote, menu_cmd, query, message_icon, on_close)
+function update_menu_uosc(menu_type, menu_title, menu_item, menu_footnote, menu_cmd, query, message_icon, on_close, only_if_open)
     local items = {}
     if type(menu_item) == "string" then
         table.insert(items, {
@@ -676,13 +679,22 @@ function update_menu_uosc(menu_type, menu_title, menu_item, menu_footnote, menu_
         menu_props.on_close = on_close
     end
 
+    local json_props = utils.format_json(menu_props)
     local current_menu_type = mp.get_property_native('user-data/uosc/menu/type')
+    local current_type = current_menu_type and tostring(current_menu_type) or nil
     local cmd = "open-menu"
-    if current_menu_type and tostring(current_menu_type) == tostring(menu_type) then
+    if current_type == tostring(menu_type) then
         cmd = "update-menu"
+    elseif only_if_open then
+        -- 异步结果到达时用户可能已经退出了搜索界面。只有当前仍停留在
+        -- 手动搜索界面（结果页 menu_anime 或输入页 menu_danmaku）时才更新；
+        -- 界面已关闭或被其他菜单取代时只返回内容供缓存，绝不重新弹出。
+        if current_type ~= "menu_danmaku" then
+            msg.verbose("异步搜索结果已缓存，当前未显示搜索菜单，不弹出界面")
+            return json_props
+        end
     end
 
-    local json_props = utils.format_json(menu_props)
     mp.commandv("script-message-to", "uosc", cmd, json_props)
 
     return json_props
