@@ -91,8 +91,23 @@ local formatters = {
             return clean_name(name) .. " E" .. episode
         end
     },
+    -- 不能把“话/集/回”写成 [话集回]：Lua 按字节匹配字符类，“部”等字的
+    -- UTF-8 首字节与“集”相同，会把“SGNB第48部”误判成第48集。
+    -- 这里逐字写成三个分支，只匹配完整的目标汉字。
     {
-        regex = "^(.-)%s*第%s*(%d+[%.v]?%d*)%s*[话集回]",
+        regex = "^(.-)%s*第%s*(%d+[%.v]?%d*)%s*话",
+        format = function(name, episode)
+            return clean_name(name) .. " E" .. episode:gsub("v%d+$","")
+        end
+    },
+    {
+        regex = "^(.-)%s*第%s*(%d+[%.v]?%d*)%s*集",
+        format = function(name, episode)
+            return clean_name(name) .. " E" .. episode:gsub("v%d+$","")
+        end
+    },
+    {
+        regex = "^(.-)%s*第%s*(%d+[%.v]?%d*)%s*回",
         format = function(name, episode)
             return clean_name(name) .. " E" .. episode:gsub("v%d+$","")
         end
