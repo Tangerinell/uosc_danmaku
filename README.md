@@ -1,6 +1,6 @@
 # uosc_danmaku
 
-> 当前 fork 版本为 `2.2.0.7`，更新于 2026-11-28。
+> 当前 fork 版本为 `2.2.0.8`，更新于 2026-12-26。
 >
 > 本 fork 仓库：https://github.com/Tangerinell/uosc_danmaku
 >
