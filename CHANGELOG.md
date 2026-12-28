@@ -3,7 +3,7 @@
 本仓库是 [Tony15246/uosc_danmaku](https://github.com/Tony15246/uosc_danmaku) 的 fork。
 版本号沿用 `main.lua` 中的 `VERSION`，格式为 `上游版本.修订号`。
 
-## [未发布]
+## [2.2.0.11] - 2026-12-29
 
 - 修复 `format_filename` 把 `[SGNB-311 V2]` 这类方括号发布组标签中的 `-数字` 误判为集数的问题（此前会解析成标题 `SGNB`、集数 `311`，掩盖了真正的光盘标题/文件名片名）
 - 光盘/ISO 外部源回退链增加文件名片名：原光盘标题与父目录名都无可用候选时，再用 `format_filename` 从文件名方括号中提取的片名（如 `铃芽之旅 Suzume no Tojimari (2022)`）查外部源，之后才进入 API 标题匹配与 `hashOnly`
