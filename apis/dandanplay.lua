@@ -1964,6 +1964,24 @@ function get_danmaku_with_hash(file_name, file_path)
             local function fallback_after_external()
                 match_anime_by_title(run_hash_matching)
             end
+            local function try_formatted_title()
+                local formatted_title = ""
+                if type(format_filename) == "function" then
+                    formatted_title = format_filename(file_name) or ""
+                end
+                if formatted_title ~= "" and type(title_replace) == "function" then
+                    formatted_title = title_replace(formatted_title)
+                end
+                if formatted_title == "" or formatted_title == title then
+                    fallback_after_external()
+                    return
+                end
+                match_debug("disc external fallback to filename title=%s", tostring(formatted_title))
+                try_extra_before_hash(formatted_title, season_num, episode_num, function(formatted_matched)
+                    if formatted_matched then return end
+                    fallback_after_external()
+                end)
+            end
             local function try_folder_title()
                 local folder_title = ""
                 if type(get_parent_directory_title) == "function" then
@@ -1973,13 +1991,13 @@ function get_danmaku_with_hash(file_name, file_path)
                     folder_title = title_replace(folder_title)
                 end
                 if folder_title == "" or folder_title == title then
-                    fallback_after_external()
+                    try_formatted_title()
                     return
                 end
                 match_debug("disc external fallback to folder title=%s", tostring(folder_title))
                 try_extra_before_hash(folder_title, season_num, episode_num, function(folder_matched)
                     if folder_matched then return end
-                    fallback_after_external()
+                    try_formatted_title()
                 end)
             end
             match_debug("disc external first title=%s", tostring(title))

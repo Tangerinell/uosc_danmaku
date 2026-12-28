@@ -127,6 +127,11 @@ local formatters = {
     {
         regex = "^(.-)%s*[%-#]%s*(%d+%.?%d*)%s*",
         format = function(name, episode)
+            -- `[SGNB-311 V2]` 这类方括号发布组标签中的 "-数字" 不是集数；
+            -- 若捕获到的 name 含未闭合的 "[", 跳过本规则，交给后续方括号标题规则。
+            if name:find("[", 1, true) and not name:find("]", 1, true) then
+                return nil
+            end
             return clean_name(name) .. " E" .. episode
         end
     },
@@ -167,8 +172,8 @@ function format_filename(title)
     for _, formatter in ipairs(formatters) do
         local matches = {title:match(formatter.regex)}
         if #matches > 0 then
-            title = formatter.format(unpack(matches))
-            return title
+            local formatted = formatter.format(unpack(matches))
+            if formatted ~= nil then return formatted end
         end
     end
 end
