@@ -817,11 +817,15 @@ local function match_extra_anime(title, season_num, episode_num, callback)
 end
 
 -- 直接查询弹弹 Play 的标题匹配，作为后台统一搜索失败时的兜底。
-local function match_anime_by_title()
+local function match_anime_by_title(on_failed)
     local title, season_num, episode_num = parse_title()
     if not title then
-        mp.commandv("script-message", "auto_load_fallback")
-        msg.error("无法解析媒体标题")
+        if on_failed then
+            on_failed()
+        else
+            mp.commandv("script-message", "auto_load_fallback")
+            msg.error("无法解析媒体标题")
+        end
         return
     end
     match_debug("title-match start title=%s season=%s episode=%s",
@@ -1019,9 +1023,14 @@ local function match_anime_by_title()
                     match_debug("title-match retry original after blocked: %s", tostring(fallback_title))
                     search_with_title(fallback_title)
                 else
-                    mp.commandv("script-message", "auto_load_fallback")
-                    match_debug("title-match final stop: blocked")
-                    msg.info("候选结果存在季数或相似度冲突，已静默结束自动匹配")
+                    if on_failed then
+                        match_debug("title-match final stop: blocked -> final fallback")
+                        on_failed()
+                    else
+                        mp.commandv("script-message", "auto_load_fallback")
+                        match_debug("title-match final stop: blocked")
+                        msg.info("候选结果存在季数或相似度冲突，已静默结束自动匹配")
+                    end
                 end
                 return
             end
@@ -1036,9 +1045,14 @@ local function match_anime_by_title()
             match_debug("title-match fallthrough to extra fallback")
             match_extra_anime(title, season_num, episode_num, function(extra_matched)
                 if not extra_matched then
-                    mp.commandv("script-message", "auto_load_fallback")
-                    match_debug("all paths failed: auto_load_fallback")
-                    msg.info("没有找到合适的匹配结果")
+                    if on_failed then
+                        match_debug("title-match fallthrough exhausted -> final fallback")
+                        on_failed()
+                    else
+                        mp.commandv("script-message", "auto_load_fallback")
+                        match_debug("all paths failed: auto_load_fallback")
+                        msg.info("没有找到合适的匹配结果")
+                    end
                 end
             end)
         end
@@ -1355,6 +1369,79 @@ local function select_background_search_item(items, episode_num, episode_unknown
     return false, false
 end
 
+-- 外部 360 源优先于哈希：仅用外部源候选尝试当前标题（含候选缩短）。
+-- 只有能确定加载的条目（电影，或已明确集数的剧集且容量足够）才直接加载并返回 true；
+-- 否则返回 false，由调用方继续 API 标题匹配与 hashOnly 最后兜底。
+-- 集数未知的多集剧集不在这里猜测，避免抢在精确哈希前触发“无法确定集数”。
+local function try_extra_before_hash(title, season_num, episode_num, callback)
+    if type(get_extra_search_items_async) ~= "function" then
+        callback(false)
+        return
+    end
+    local search_title = add_season_to_search_title(title, season_num)
+    local candidates
+    if type(get_title_search_candidates) == "function" then
+        candidates = get_title_search_candidates(search_title)
+    end
+    if not candidates or #candidates == 0 then candidates = { search_title } end
+    match_debug("extra-before-hash start title=%s season=%s episode=%s candidates=%d",
+        tostring(title), tostring(season_num), tostring(episode_num), #candidates)
+
+    local index = 1
+    local function try_next()
+        local candidate = candidates[index]
+        if not candidate then
+            match_debug("extra-before-hash no usable external candidate -> title/API fallback")
+            callback(false)
+            return
+        end
+        index = index + 1
+        -- 只查外部 360 源，不查询自定义 API；外部源结果仍按既有季数/相似度/
+        -- 冲突/来源优先级规则评估。
+        get_extra_search_items_async(candidate, nil, function(items, search_queries)
+            local extra_items = {}
+            for _, item in ipairs(items or {}) do
+                local value = item and item.value
+                if type(value) == "table" and value[3] == "get-extra-event" then
+                    extra_items[#extra_items + 1] = item
+                end
+            end
+            local accepted = false
+            if #extra_items > 0 then
+                local _, best = evaluate_background_candidates(extra_items, episode_num, season_num, title, search_queries)
+                if best and best.item then
+                    local wanted_episode = tonumber(episode_num)
+                    local series_ambiguous = not wanted_episode and is_background_search_item_series(best.item)
+                    local capacity_insufficient = false
+                    if wanted_episode and best.is_extra and best.item.series_site == tostring(best.item.value[7]) then
+                        local count = tonumber(best.item.series_episode_count or 0)
+                        if count > 0 and count < wanted_episode then capacity_insufficient = true end
+                    end
+                    if series_ambiguous then
+                        match_debug("extra-before-hash candidate rejected: series episode unknown raw=%s",
+                            tostring(best.raw_title))
+                    elseif capacity_insufficient then
+                        match_debug("extra-before-hash candidate rejected: capacity insufficient raw=%s",
+                            tostring(best.raw_title))
+                    else
+                        match_debug("extra-before-hash selected raw=%s score=%s source=%s",
+                            tostring(best.raw_title), best.score and string.format("%.3f", best.score) or "nil",
+                            tostring(best.is_extra and best.item.value[7] or best.item.value[6]))
+                        accepted = select_background_search_item(extra_items, episode_num, false,
+                            season_num, title, search_queries)
+                    end
+                end
+            end
+            if accepted then
+                callback(true)
+            else
+                try_next()
+            end
+        end)
+    end
+    try_next()
+end
+
 -- 自动匹配统一复用手动搜索的结果；整个过程不打开搜索菜单。
 local function match_anime(on_failed, skip_background)
     if AUTO_MATCHING then
@@ -1449,14 +1536,19 @@ local function match_anime(on_failed, skip_background)
             end
 
             if blocked then
-                mp.commandv("script-message", "auto_load_fallback")
-                match_debug("background path stopped: low confidence/conflict")
-                msg.info("后台候选结果低置信或存在冲突，已静默结束自动匹配")
+                if on_failed then
+                    match_debug("background blocked -> final fallback")
+                    on_failed()
+                else
+                    mp.commandv("script-message", "auto_load_fallback")
+                    match_debug("background path stopped: low confidence/conflict")
+                    msg.info("后台候选结果低置信或存在冲突，已静默结束自动匹配")
+                end
                 return
             end
 
             if on_failed then
-                match_debug("background no usable candidate -> hash/filename fallback")
+                match_debug("background no usable candidate -> title/hash fallback")
                 on_failed()
             else
                 -- 没有可直接加载的外部条目时，保留原有弹弹 Play 标题匹配兜底。
@@ -1826,19 +1918,19 @@ function get_danmaku_with_hash(file_name, file_path)
     end
     local title, season_num, episode_num = parse_title()
 
-    -- after_background_failure=true 表示后台候选搜索已经失败过，哈希未命中后
-    -- 只做标题匹配兜底，不再重复后台搜索；false/nil 表示哈希是“本地文件标题
-    -- 无法确定集数时先做的精确探测”，未命中后必须继续完整的后台候选搜索，
-    -- 不能跳过候选缩短（否则只剩完整长标题的单次 API/外部源查询）。
-    local function run_hash_matching(after_background_failure)
-        local function fallback_to_title_match()
-            match_anime(nil, after_background_failure == true)
+    -- 哈希只作为最后兜底：外部 360 源、后台候选搜索、API 标题匹配都失败后
+    -- 才会走到这里。hashOnly 请求逻辑保持不变；未命中或无法计算哈希时直接报告失败。
+    local function run_hash_matching()
+        local function fail_auto_match()
+            mp.commandv("script-message", "auto_load_fallback")
+            match_debug("all paths failed: auto_load_fallback")
+            msg.info("没有找到合适的匹配结果")
         end
         -- 只对本地文件做 hashOnly 精确探测：协议流/转码/分片的前 16MB 不代表
         -- 原始文件，下载临时片段耗时且几乎不可能命中；hashOnly 也不会让服务端
         -- 退回按文件名猜，因此不再使用 hashAndFileName。
         if is_protocol(file_path) or type(MD5) ~= "table" or not MD5.sum then
-            fallback_to_title_match()
+            fail_auto_match()
             return
         end
         local dir = get_parent_directory(file_path)
@@ -1849,14 +1941,14 @@ function get_danmaku_with_hash(file_name, file_path)
             end
         end
         if contains_any(excluded_path, dir) then
-            fallback_to_title_match()
+            fail_auto_match()
             return
         end
         match_file(file_path, file_name, function(error)
             if error then
                 msg.error(error)
                 msg.info("尝试通过解析文件名获取弹幕")
-                fallback_to_title_match()
+                fail_auto_match()
             end
         end)
     end
@@ -1865,16 +1957,52 @@ function get_danmaku_with_hash(file_name, file_path)
         local current_path = mp.get_property("path") or file_path
         local disc_media = is_disc_media_path(current_path) or is_disc_media_path(file_path)
         local can_hash = not is_protocol(file_path) and type(MD5) == "table" and MD5.sum ~= nil
-        if can_hash and not disc_media and auto_match_episode_unknown()
+        if disc_media then
+            -- 光盘/ISO：先用原光盘标题（如 G2PB074，可能只是盘内编码）尝试外部
+            -- 360 源；无可用候选时回退到镜像所在父目录名（如 超脱）再试外部源；
+            -- 仍无结果才进入 API 标题匹配，最后用 hashOnly 兜底。
+            local function fallback_after_external()
+                match_anime_by_title(run_hash_matching)
+            end
+            local function try_folder_title()
+                local folder_title = ""
+                if type(get_parent_directory_title) == "function" then
+                    folder_title = get_parent_directory_title(file_path) or ""
+                end
+                if folder_title ~= "" and type(title_replace) == "function" then
+                    folder_title = title_replace(folder_title)
+                end
+                if folder_title == "" or folder_title == title then
+                    fallback_after_external()
+                    return
+                end
+                match_debug("disc external fallback to folder title=%s", tostring(folder_title))
+                try_extra_before_hash(folder_title, season_num, episode_num, function(folder_matched)
+                    if folder_matched then return end
+                    fallback_after_external()
+                end)
+            end
+            match_debug("disc external first title=%s", tostring(title))
+            try_extra_before_hash(title, season_num, episode_num, function(parsed_matched)
+                if parsed_matched then return end
+                try_folder_title()
+            end)
+        elseif can_hash and auto_match_episode_unknown()
             and get_auto_match_ambiguous_action() ~= "first" then
-            -- 本地文件标题无法确定集数且目录无历史时，先确认是否存在精确哈希匹配，
-            -- 避免标题搜索得到的“第一集”结论覆盖掉精确的非第一集结果。
-            run_hash_matching(false)
+            -- 本地文件标题无法确定集数且目录无历史时，优先级为：
+            -- 外部 360 源 → 自定义 API 标题匹配 → hashOnly 最后兜底。
+            try_extra_before_hash(title, season_num, episode_num, function(extra_matched)
+                if extra_matched then return end
+                match_anime_by_title(run_hash_matching)
+            end)
         else
-            -- 其余情况先标题搜索；本地文件失败后再用精确哈希兜底。
-            match_anime(can_hash and function() run_hash_matching(true) end or nil)
+            -- 其余情况先后台统一搜索（外部源 + API），失败后再 API 标题匹配，
+            -- 最后才用 hashOnly 兜底。
+            match_anime(function()
+                match_anime_by_title(run_hash_matching)
+            end)
         end
     else
-        run_hash_matching(false)
+        run_hash_matching()
     end
 end

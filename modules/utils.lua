@@ -968,7 +968,7 @@ local function first_bracketed_title(value)
 end
 
 -- 从父目录开始向上查找，跳过光盘结构和常见媒体库目录。
-local function get_parent_directory_title(path)
+function get_parent_directory_title(path)
     local directory = get_parent_directory(path)
     if not directory then return "" end
     local dir, title = utils.split_path(directory:sub(1, -2))
