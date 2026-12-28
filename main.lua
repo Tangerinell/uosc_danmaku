@@ -1,11 +1,11 @@
--- Fork 版本：基于上游 Tony15246/uosc_danmaku master（合并基点 74ade6c，2026-11-25）
--- 本次合并内容：搜索历史、黑名单菜单、title_replace 规则文件、
--- 搜索完成统计行、网络流历史加载思路吸收、message_alignment 改名
+-- Fork 版本：基于上游 Tony15246/uosc_danmaku main（合并基点 74ade6c，2026-11-25；2026-12-29 合并上游至 74cf7a9）
+-- 最近合并：上游 #440 弹幕去重/合并计数/拥挤自动缩字、#439 保存弹幕不污染 COMMENTS
+-- 此前吸收：搜索历史、黑名单菜单、title_replace 规则文件、搜索完成统计行、网络流历史加载等
 -- 附加改动：已移除内置脚本自动更新/检查更新（check-update + modules/update.lua），
 -- 防止检查更新时被上游发行版覆盖本 fork 的修改；更新请手动拉取本仓库。
--- 合并日期：2026-11-26
--- 最后更新：2026-12-26
-VERSION = "2.2.0.8"
+-- 合并日期：2026-11-26（2026-12-29 更新）
+-- 最后更新：2026-12-29
+VERSION = "2.2.0.9"
 
 mp.commandv('script-message', 'uosc_danmaku-version', VERSION)
 

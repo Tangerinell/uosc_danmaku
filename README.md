@@ -1,6 +1,6 @@
 # uosc_danmaku
 
-> 当前 fork 版本为 `2.2.0.8`，更新于 2026-12-26。
+> 当前 fork 版本为 `2.2.0.9`，更新于 2026-12-29。
 >
 > 本 fork 仓库：https://github.com/Tangerinell/uosc_danmaku
 >
@@ -659,8 +659,8 @@ save_danmaku=yes
 
 `save_danmaku_local_mode` 用于选择本地媒体（普通本地视频和本地 ISO 镜像）的保存位置：
 
-- `same_dir`：保存到视频同目录（默认值）
-- `specified_dir`：保存到 `save_danmaku_path`；如果没有填写指定目录，则回退到视频同目录
+- `same_dir`：保存到媒体同目录（默认值）
+- `specified_dir`：保存到 `save_danmaku_path`；如果没有填写指定目录，则回退到媒体同目录
 
 `dvd://`、`bd://` 等光盘协议和网络媒体不受 `save_danmaku_local_mode` 影响，统一使用 `save_danmaku_path`。
 
