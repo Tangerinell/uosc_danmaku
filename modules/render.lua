@@ -339,11 +339,14 @@ end
 
 local message_overlay = mp.create_osd_overlay('ass-events')
 local message_timer = mp.add_timeout(3, function()
+    msg.debug("[osd] message hidden")
     message_overlay:remove()
 end, true)
 
 function show_message(text, time)
-    message_timer.timeout = time or 3
+    time = time or 3
+    msg.debug(("[osd] show_message time=%s text=%s"):format(tostring(time), tostring(text)))
+    message_timer.timeout = time
     message_timer:kill()
     message_overlay:remove()
     local message = string.format("{\\an%d\\pos(%d,%d)}%s", options.message_alignment,
@@ -402,6 +405,7 @@ mp.add_hook("on_unload", 50, function()
     end
     AUTO_MATCHING = false
     AUTO_MATCHING_STAGE = "idle"
+    AUTO_MATCH_FAILURE_TEXT = nil
     FALLBACK_TRIGGER, COMMENTS, DELAY = false, nil, 0
     stop_time_observer()
     overlay_low:remove()

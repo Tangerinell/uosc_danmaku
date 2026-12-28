@@ -41,6 +41,7 @@ PID = utils.getpid()
 DANMAKU = {sources = {}, count = 1}
 ENABLED, AUTO_MATCHING, FALLBACK_TRIGGER, COMMENTS, DELAY = false, false, false, nil, 0
 AUTO_MATCHING_STAGE = "idle"
+AUTO_MATCH_FAILURE_TEXT = nil
 
 -- 自动匹配总开关与弹幕显示开关一样写入 history，因而在切换文件或重启
 -- mpv 后仍保持用户最后一次选择。没有历史记录时才使用配置文件默认值。
@@ -188,6 +189,14 @@ if type(update_danmaku_button) == "function" then
 end
 
 -- 自动匹配过程的状态提示不改变弹幕显示状态。
+local auto_status_keepalive = nil
+local function stop_auto_status_keepalive()
+    if auto_status_keepalive then
+        auto_status_keepalive:kill()
+        auto_status_keepalive = nil
+    end
+end
+
 function show_auto_match_status(text, time)
     if AUTO_MATCHING and AUTO_MATCHING_STAGE ~= "waiting" then
         local status = text
@@ -195,6 +204,23 @@ function show_auto_match_status(text, time)
             status = "弹幕加载中..."
         end
         show_message(status, time)
+        -- 网络较慢或走了哈希下载等回退时，单次状态提示的 30 秒会先到期；
+        -- 只要仍处于 matching 阶段就每 10 秒续期，直到成功/失败/关闭。
+        if AUTO_MATCHING_STAGE == "matching" then
+            if not auto_status_keepalive then
+                auto_status_keepalive = mp.add_periodic_timer(10, function()
+                    if AUTO_MATCHING and AUTO_MATCHING_STAGE == "matching" and not has_loaded_comments() then
+                        show_message("自动搜索匹配弹幕中...", 30)
+                    else
+                        stop_auto_status_keepalive()
+                    end
+                end)
+            end
+        else
+            stop_auto_status_keepalive()
+        end
+    else
+        stop_auto_status_keepalive()
     end
 end
 
@@ -209,6 +235,9 @@ end
 -- 开启显示时只在自动匹配允许联网时启动网络请求；已有本地 XML 仍会优先加载。
 function set_danmaku_display_state(visible)
     visible = visible == true
+    msg.debug(("[match] display toggle visible=%s stage=%s loading=%s fallback=%s"):format(
+        tostring(visible), tostring(AUTO_MATCHING_STAGE), tostring(auto_matching_in_progress()),
+        tostring(FALLBACK_TRIGGER)))
     local current = get_danmaku_visibility()
     if current == visible then
         refresh_danmaku_processing_state()
@@ -227,12 +256,17 @@ function set_danmaku_display_state(visible)
             local path = mp.get_property("path")
             local allow_network = auto_matching_enabled(path)
             local loading = auto_matching_in_progress()
+            -- 自动匹配已经结束并失败时，切换显示开关只恢复失败提示，
+            -- 不再重新调用 init() 发起一轮同样会失败的后台搜索。
+            local match_failed = AUTO_MATCHING and not loading and AUTO_MATCHING_STAGE == "failed"
             if loading and AUTO_MATCHING_STAGE ~= "waiting" then
                 show_message(auto_matching_status_text(), 30)
+            elseif match_failed then
+                show_message(AUTO_MATCH_FAILURE_TEXT or "自动匹配未找到弹幕，可手动搜索", 3)
             else
                 show_message("打开弹幕", 2)
             end
-            if not loading then
+            if not loading and not match_failed then
                 init(path, allow_network)
             end
         else
@@ -515,6 +549,11 @@ end
 
 function get_auto_match_ambiguous_action()
     local action = tostring(options.auto_match_ambiguous_action or "skip"):lower()
+    -- 自动匹配只允许静默跳过或按既有的 first 规则继续，避免后台流程
+    -- 因为配置值为 menu 而突然打开选择菜单。手动搜索仍可使用 menu。
+    if AUTO_MATCHING and action == "menu" then
+        return "skip"
+    end
     if action == "menu" or action == "first" then
         return action
     end
@@ -526,7 +565,8 @@ function finish_auto_match_ambiguous()
     if not AUTO_MATCHING then return end
     FALLBACK_TRIGGER = true
     AUTO_MATCHING_STAGE = "failed"
-    show_message("无法确定集数，请手动选择剧集", 3)
+    AUTO_MATCH_FAILURE_TEXT = "无法确定集数，请手动选择剧集"
+    show_message(AUTO_MATCH_FAILURE_TEXT, 3)
     msg.info("自动匹配到剧集但无法确定集数，已跳过加载")
 end
 
@@ -987,6 +1027,7 @@ local function start_auto_matching_for_current_file()
     AUTO_MATCHING_STAGE = "matching"
     ENABLED = true
     FALLBACK_TRIGGER = false
+    AUTO_MATCH_FAILURE_TEXT = nil
     auto_retry_path = path
     auto_retry_last_title = mp.get_property("media-title")
     local title = parse_title()
@@ -1042,6 +1083,7 @@ local function set_auto_matching_switch(enabled)
         auto_retry_last_title = nil
         AUTO_MATCHING = false
         AUTO_MATCHING_STAGE = "idle"
+        AUTO_MATCH_FAILURE_TEXT = nil
         show_message("自动匹配已关闭", 2)
     end
     refresh_danmaku_processing_state()
@@ -1079,6 +1121,10 @@ function auto_load_danmaku(path, dir, filename, number)
                 else
                     playing_number = get_episode_number(filename)
                 end
+                msg.debug(("[match] history hit: dir=%s anime=%s episodeTitle=%s episodeNumber=%s sourceEpisode=%s fnameMatch=%s playing=%s")
+                    :format(tostring(dir), tostring(history_dir.animeTitle), tostring(history_dir.episodeTitle),
+                        tostring(history_number), tostring(history_extra and history_extra.episodenum),
+                        tostring(filename == history_fname), tostring(playing_number)))
                 if playing_number ~= nil then
                     local x = playing_number - history_number --获取集数差值
                     DANMAKU.episode = episode_number and string.format("第%s话", episode_number + x) or history_dir.episodeTitle
@@ -1120,18 +1166,28 @@ function init(path, allow_network)
     if not allow_network then return end
     if AUTO_MATCHING then
         AUTO_MATCHING_STAGE = "matching"
+        AUTO_MATCH_FAILURE_TEXT = nil
         show_auto_match_status("自动搜索匹配弹幕中...", 30)
     end
     if is_protocol(path) then
         load_danmaku_for_url(path)
     end
-    if dir and filename and not is_iso_media(path) then
-        local danmaku_xml = get_save_danmaku_output(path, filename)
-        if file_exists(danmaku_xml) then
-            add_danmaku_source_local(danmaku_xml, true)
-        else
+    if dir and filename then
+        if is_iso_media(path) then
+            -- 已保存的同目录/指定目录 XML 已由函数开头的 load_saved_danmaku
+            -- 统一检查；这里直接走与 file-loaded 相同的自动匹配/历史入口。
+            -- 此前这里对 ISO 是空操作，关闭自动匹配再打开后会停在
+            -- “自动搜索匹配弹幕中...”而没有任何请求。
             auto_load_danmaku(path, dir, filename)
             addon_danmaku(dir, true)
+        else
+            local danmaku_xml = get_save_danmaku_output(path, filename)
+            if file_exists(danmaku_xml) then
+                add_danmaku_source_local(danmaku_xml, true)
+            else
+                auto_load_danmaku(path, dir, filename)
+                addon_danmaku(dir, true)
+            end
         end
     end
 end
@@ -1177,6 +1233,7 @@ mp.register_event("file-loaded", function()
     ENABLED = saved_visibility or should_auto_match
     AUTO_MATCHING = should_auto_match
     AUTO_MATCHING_STAGE = should_auto_match and "matching" or "idle"
+    AUTO_MATCH_FAILURE_TEXT = nil
     toggle_danmaku_switch(saved_visibility and "on" or "off")
 
     cancel_auto_match_retry()
@@ -1185,9 +1242,13 @@ mp.register_event("file-loaded", function()
     auto_retry_last_title = nil
     if should_auto_match then
         auto_retry_path = path
-        auto_retry_active = true
         auto_retry_last_title = mp.get_property("media-title")
         if not parse_title() or not video or video["image"] or video["albumart"] or fps < 23 then
+            -- 只有确实需要等待标题/视频属性/帧率时才标记“重试等待中”。
+            -- 正常起播会立即开始匹配，若此处保留 true，失败后
+            -- auto_matching_in_progress() 仍会为真，切换显示开关时
+            -- 又会把“自动搜索匹配弹幕中...”显示出来。
+            auto_retry_active = true
             AUTO_MATCHING_STAGE = "waiting"
             schedule_auto_match_retry(path)
         end
@@ -1300,12 +1361,16 @@ mp.register_script_message("toggle-auto-matching", function()
 end)
 
 mp.register_script_message("auto_load_fallback", function()
+    msg.debug(("[match] auto_load_fallback stage=%s fallback=%s comments=%s"):format(
+        tostring(AUTO_MATCHING_STAGE), tostring(FALLBACK_TRIGGER),
+        tostring(type(COMMENTS) == "table" and #COMMENTS or nil)))
     if has_loaded_comments() or FALLBACK_TRIGGER then return end
 
     -- 所有源都被用户屏蔽时，空列表是预期状态，不显示“未匹配到弹幕”。
     if AUTO_MATCHING and all_danmaku_sources_blocked() then
         FALLBACK_TRIGGER = true
         AUTO_MATCHING_STAGE = "failed"
+        AUTO_MATCH_FAILURE_TEXT = "所有弹幕源已被屏蔽"
         return
     end
 
@@ -1313,8 +1378,9 @@ mp.register_script_message("auto_load_fallback", function()
     FALLBACK_TRIGGER = true
     if AUTO_MATCHING then
         AUTO_MATCHING_STAGE = "failed"
+        AUTO_MATCH_FAILURE_TEXT = "自动匹配未找到弹幕，可手动搜索"
     end
-    show_message("自动匹配未找到弹幕", 3)
+    show_message("自动匹配未找到弹幕，可手动搜索", 3)
     msg.info("自动加载弹幕失败")
 end)
 
