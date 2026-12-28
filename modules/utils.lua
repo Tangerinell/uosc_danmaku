@@ -874,6 +874,29 @@ function get_title_search_candidates(title)
     -- 如果括号后还有其他内容，使用括号前的结构性前缀。
     local bracket_prefix = separated:match("^(.-)%s*[%(%[%{]")
     if bracket_prefix then add(bracket_prefix) end
+
+    -- 去掉常见的配音/版本标签后重试完整标题：例如
+    -- “蜡笔小新 台配 第一季 (1992)” → “蜡笔小新 第一季 (1992)”。
+    -- 这些标签不是作品名的一部分，部分搜索源带着它们会检索不到正确条目；
+    -- 只在完整标题本身没有可用结果时才会走到这里。
+    local edition_tags = {
+        "台配", "中配", "国配", "国语", "粤语", "日语", "原声", "国粤双语", "双语",
+        "中字", "繁体", "简体", "高清", "超清", "蓝光", "修复版", "完整版", "未删减",
+    }
+    local function strip_edition_tags(value)
+        local result = value
+        for _, tag in ipairs(edition_tags) do
+            result = result:gsub("%s*" .. tag .. "%s*", " ")
+        end
+        result = result:gsub("%s+", " ")
+        return trim_title(result)
+    end
+    local stripped = strip_edition_tags(original)
+    if stripped ~= original then
+        add(stripped)
+        local without_tail = stripped:gsub("%s*%b()%s*$", ""):gsub("%s*%b[]%s*$", ""):gsub("%s*%b{}%s*$", "")
+        if without_tail ~= stripped then add(without_tail) end
+    end
     add_token_prefixes(separated)
 
     return candidates

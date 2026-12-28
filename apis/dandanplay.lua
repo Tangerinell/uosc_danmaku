@@ -2,6 +2,16 @@ local msg = require('mp.msg')
 local utils = require("mp.utils")
 local unpack = unpack or table.unpack
 
+-- 自动匹配的按需调试日志：只有把 uosc_danmaku 的 msg-level 调到 debug/verbose
+-- 时才会输出，用来排查“为什么选了这个条目/来源/集数”。不记录任何 URL/凭据。
+local function match_debug(fmt, ...)
+    if select("#", ...) > 0 then
+        msg.debug("[match] " .. string.format(fmt, ...))
+    else
+        msg.debug("[match] " .. tostring(fmt))
+    end
+end
+
 -- 提前声明，供 match_episode 在函数定义之前引用。
 local classify_search_result_type
 
@@ -348,14 +358,255 @@ local function match_episode(animeTitle, bangumiId, episode_num, api_server, res
     end)
 end
 
--- 规范化自动匹配用的标题，兼容 360 搜索结果中的年份和季数后缀。
+local SCORE_ACCEPT = 0.75
+local SCORE_TIE_GAP = 0.03
+local SOURCE_PRIORITY = {
+    bilibili1 = 1,
+    imgo = 2,
+    qq = 3,
+    qiyi = 4,
+    youku = 5,
+}
+local CHINESE_NUMERAL_SET = {
+    ["零"] = true, ["一"] = true, ["二"] = true, ["三"] = true, ["四"] = true,
+    ["五"] = true, ["六"] = true, ["七"] = true, ["八"] = true, ["九"] = true,
+    ["十"] = true, ["百"] = true, ["千"] = true, ["万"] = true, ["两"] = true,
+}
+
+local function trim_text(value)
+    return (tostring(value or ""):gsub("^%s*(.-)%s*$", "%1"))
+end
+
+local function ascii_lower(value)
+    return (tostring(value or ""):gsub("[A-Z]", function(char)
+        return string.char(char:byte() + 32)
+    end))
+end
+
+local function is_chinese_numeral_char(char)
+    return CHINESE_NUMERAL_SET[char] == true or char:match("^%d$") ~= nil
+end
+
+local function is_ascii_alnum_byte(byte)
+    return byte and ((byte >= 48 and byte <= 57)
+        or (byte >= 65 and byte <= 90)
+        or (byte >= 97 and byte <= 122))
+end
+
+-- 去掉标题末尾的“第N季/部”后缀。逐字符处理，避免多字节字符类误判。
+local function strip_trailing_season_suffix(title)
+    local chars = utf8_to_table(title)
+    local last = chars[#chars]
+    if last ~= "季" and last ~= "部" then return title end
+    local index = #chars - 1
+    local numeral_start = nil
+    while index >= 1 and is_chinese_numeral_char(chars[index]) do
+        numeral_start = index
+        index = index - 1
+    end
+    if numeral_start and index >= 1 and chars[index] == "第" then
+        local prefix = {}
+        for i = 1, index - 1 do prefix[#prefix + 1] = chars[i] end
+        return trim_text(table.concat(prefix))
+    end
+    return title
+end
+
+-- 规范化自动匹配用的标题，兼容年份、季数和尾部附加标签。
 local function normalize_auto_match_title(value)
     local title = tostring(value or "")
     title = title:gsub("（", "("):gsub("）", ")")
-    title = title:gsub("^%s*(.-)%s*$", "%1")
-    title = title:gsub("%s*第%s*[一二三四五六七八九十百千万%d]+[季部]%s*$", "")
-    title = title:gsub("%s*[sS]%d+%s*$", "")
-    return title:gsub("^%s*(.-)%s*$", "%1")
+    title = trim_text(title)
+    local changed = true
+    while changed do
+        changed = false
+        local before = title
+        title = title:gsub("%s*%(%d%d%d%d%)%s*$", "")
+        title = title:gsub("%s*%([^%)]*%)%s*$", "")
+        title = title:gsub("%s*%[.-%]%s*$", "")
+        -- API 条目标题可能带来源元数据，如 “...(1992)【动漫】from 360”。
+        -- 身份归并前去掉这段尾部，使同一作品的 API 条目与外部源条目能合并到同一组。
+        title = title:gsub("%s*【.-】%s*[Ff][Rr][Oo][Mm]%s*%S+%s*$", "")
+        title = title:gsub("%s*【.-】%s*$", "")
+        title = title:gsub("%s*[Ss][Ee][Aa][Ss][Oo][Nn]%s*%d+%s*$", "")
+        title = title:gsub("%s*[Ss]%s*%d+%s*$", "")
+        title = strip_trailing_season_suffix(trim_text(title))
+        if title ~= before then changed = true end
+    end
+    return title
+end
+
+-- 用于 Jaro-Winkler 比较的规范化标题：统一大小写和空白。
+local function normalize_compare_title(value)
+    local title = ascii_lower(normalize_auto_match_title(value))
+    return (title:gsub("%s+", " "))
+end
+
+-- 用于 Jaro-Winkler 打分的规范化标题。与身份归并不同，这里保留季数标记：
+-- 季数过滤已经单独完成，打分阶段保留“第五季/第五部/Season 5”等信息才能
+-- 区分同一作品的不同季/部，避免“第五部”因被截成基础名而排在“第五季”前面。
+local function normalize_score_title(value)
+    local title = tostring(value or "")
+    title = title:gsub("（", "("):gsub("）", ")")
+    title = trim_text(title)
+    local changed = true
+    while changed do
+        changed = false
+        local before = title
+        -- 年份括号可能出现在标题中间，例如“蜡笔小新 台配 (2009) 第五季”
+        title = title:gsub("%s*%(%d%d%d%d%)%s*", " ")
+        title = title:gsub("%s*%([^%)]*%)%s*$", "")
+        title = title:gsub("%s*%[.-%]%s*$", "")
+        title = title:gsub("%s*【.-】%s*$", "")
+        title = trim_text(title)
+        if title ~= before then changed = true end
+    end
+    title = ascii_lower(title)
+    return (title:gsub("%s+", " "))
+end
+
+-- 从候选标题中提取季数。只识别明确的季数写法，并在原始标题上解析：
+--   Season N / S01 / S01E02 / Show.S01、第N季 / 第N部、标题2(年份)
+-- 续集编号只接受 1-2 位数字，避免把“Mob Psycho 100 (2016)”误判为第 100 季。
+local function extract_season_number(title)
+    title = tostring(title or "")
+    title = title:gsub("（", "("):gsub("）", ")")
+
+    -- 1) Season N
+    local init = 1
+    while true do
+        local start_pos, end_pos, digits = title:find("[Ss][Ee][Aa][Ss][Oo][Nn]%s*(%d+)", init)
+        if not start_pos then break end
+        local prev = start_pos > 1 and title:byte(start_pos - 1) or nil
+        local prev_ok = not (is_ascii_alnum_byte(prev) or prev == 95)
+        local number = tonumber(digits)
+        if prev_ok and number and number >= 1 and number <= 999 then return number end
+        init = end_pos + 1
+    end
+
+    -- 2) S01 / S01E02 / Show.S01；S 前必须是词边界，后接 E 或非字母
+    init = 1
+    while true do
+        local start_pos, end_pos, digits = title:find("[Ss]%s*(%d+)", init)
+        if not start_pos then break end
+        local prev = start_pos > 1 and title:byte(start_pos - 1) or nil
+        local next_byte = end_pos < #title and title:byte(end_pos + 1) or nil
+        local prev_ok = not (is_ascii_alnum_byte(prev) or prev == 95)
+        local next_ok = true
+        if next_byte and ((next_byte >= 65 and next_byte <= 90) or (next_byte >= 97 and next_byte <= 122))
+            and next_byte ~= 69 and next_byte ~= 101 then
+            next_ok = false
+        end
+        local number = tonumber(digits)
+        if prev_ok and next_ok and number and number >= 1 and number <= 999 then return number end
+        init = start_pos + 1
+    end
+
+    -- 3) 中文“第N季 / 第N部”
+    local chars = utf8_to_table(title)
+    for i, char in ipairs(chars) do
+        if char == "第" then
+            local j = i + 1
+            local buffer = {}
+            while j <= #chars and #buffer < 12 do
+                local current = chars[j]
+                if current == "季" or current == "部" then
+                    if #buffer > 0 then
+                        local segment = table.concat(buffer)
+                        local number = tonumber(segment)
+                        if not number then
+                            local all_numeral = true
+                            for _, c in ipairs(buffer) do
+                                if not is_chinese_numeral_char(c) then
+                                    all_numeral = false
+                                    break
+                                end
+                            end
+                            if all_numeral then number = chinese_to_number(segment) end
+                        end
+                        if number and number >= 1 and number <= 999 then return number end
+                    end
+                    break
+                end
+                if not is_chinese_numeral_char(current) then break end
+                buffer[#buffer + 1] = current
+                j = j + 1
+            end
+        end
+    end
+
+    -- 4) “标题2(2019)”续集写法
+    local trimmed = title:gsub("%s+$", "")
+    init = 1
+    while true do
+        local start_pos, _, digits = trimmed:find("(%d%d?)%s*%(%d%d%d%d%)$", init)
+        if not start_pos then break end
+        local prev_byte = start_pos > 1 and trimmed:byte(start_pos - 1) or nil
+        local prev_char = start_pos > 1 and trimmed:sub(start_pos - 1, start_pos - 1) or ""
+        local prev_ok = not (prev_byte and prev_byte >= 48 and prev_byte <= 57)
+            and prev_char ~= "-" and prev_char ~= "."
+        local number = tonumber(digits)
+        if prev_ok and number and number >= 1 and number <= 99 then return number end
+        init = start_pos + 1
+    end
+end
+
+-- 标题明确带季数时，把季数加入搜索关键词，避免同名多季条目依赖接口顺序。
+-- 英文原名保留原始关键词作为回退。
+local function add_season_to_search_title(title, season_num)
+    if not season_num then return title end
+    local season = tonumber(season_num)
+    if not season then return title end
+    if extract_season_number(title) then return title end
+    local normalized_title = title:gsub("（", "("):gsub("）", ")")
+    local base, year_suffix = normalized_title:match("^(.-)%s*(%(%d%d%d%d%)%s*)$")
+    if not base or base == "" then
+        base = normalized_title
+        year_suffix = ""
+    end
+    local season_suffix
+    if not is_chinese(normalized_title) then
+        season_suffix = " Season " .. tostring(season)
+    else
+        season_suffix = " 第" .. number_to_chinese(season) .. "季"
+    end
+    -- 季数插在尾部年份之前，这样标题候选缩短时能自然得到“标题 第一季”，
+    -- 而不是“标题 (年份) 第一季”这种接口不认识的组合。
+    if year_suffix ~= "" then
+        return base .. season_suffix .. " " .. year_suffix
+    end
+    return base .. season_suffix
+end
+
+local function build_title_norms(aliases)
+    local norms, seen = {}, {}
+    for _, alias in ipairs(aliases or {}) do
+        local norm = normalize_score_title(alias)
+        if norm ~= "" and not seen[norm] then
+            seen[norm] = true
+            norms[#norms + 1] = norm
+        end
+    end
+    return norms
+end
+
+-- 用所有目标别名（原名、TMDB 译名等）给候选标题打分，取最高分。
+-- 中英文原本互不重合，跨文字体系的比较直接跳过，返回 nil 表示“无法判断”，
+-- 不应被当作低置信度拦截。
+local function score_title_norms(target_norms, candidate_titles)
+    local best = nil
+    for _, candidate_title in ipairs(candidate_titles or {}) do
+        local candidate = normalize_score_title(candidate_title)
+        if candidate ~= "" then
+            for _, target in ipairs(target_norms or {}) do
+                if is_chinese(target) == is_chinese(candidate) then
+                    local score = jaro_winkler(target, candidate)
+                    if not best or score > best then best = score end
+                end
+            end
+        end
+    end
+    return best
 end
 
 -- 只从搜索结果自身提供的分类/类型描述判断是否为剧集，避免把标题文字
@@ -392,52 +643,144 @@ local function match_extra_anime(title, season_num, episode_num, callback)
         return
     end
 
-    local target_title = normalize_auto_match_title(title)
-    if target_title == "" then
+    if trim_text(title) == "" then
         callback(false)
         return
     end
 
-    get_extra_search_items_async(title, nil, function(items)
+    local wanted_season = season_num and tonumber(season_num) or nil
+    local wanted_episode = episode_num and tonumber(episode_num) or nil
+    match_debug("extra start title=%s season=%s episode=%s", tostring(title), tostring(wanted_season), tostring(wanted_episode))
+
+    get_extra_search_items_async(title, nil, function(items, search_queries)
+        local aliases = { title }
+        for _, query in ipairs(search_queries or {}) do aliases[#aliases + 1] = query end
+        local target_norms = build_title_norms(aliases)
+
         local candidates = {}
         local series_candidates = {}
-        for _, item in ipairs(items or {}) do
+        for index, item in ipairs(items or {}) do
             local value = item and item.value
             if type(value) == "table" and value[1] == "script-message-to" and
                 value[3] == "get-extra-event" then
-                local candidate_title = normalize_auto_match_title(value[8] or item.title)
-                if candidate_title ~= "" then
-                    local score = jaro_winkler(target_title, candidate_title)
-                    if candidate_title == target_title then score = 1 end
-                    if score >= 0.75 then
-                        local source_priority = {
-                            bilibili1 = 1,
-                            imgo = 2,
-                            qq = 3,
-                            qiyi = 4,
-                            youku = 5,
-                        }
-                        table.insert(candidates, {
+                local raw_title = tostring(value[8] or item.title or "")
+                if trim_text(raw_title) ~= "" then
+                    -- 季数必须从原始标题解析：normalize 会去掉尾部季数标记。
+                    local season = extract_season_number(raw_title)
+                    local score = score_title_norms(target_norms, { raw_title })
+                    if score and score >= SCORE_ACCEPT then
+                        local capacity_ok = nil
+                        if wanted_episode and item.series_site == tostring(value[7] or "") then
+                            local count = tonumber(item.series_episode_count or 0)
+                            if count > 0 then capacity_ok = count >= wanted_episode end
+                        end
+                        local candidate = {
                             value = value,
+                            raw_title = raw_title,
                             score = score,
-                            priority = source_priority[tostring(value[7] or "")] or 99,
-                        })
+                            priority = SOURCE_PRIORITY[tostring(value[7] or "")] or 99,
+                            season = season,
+                            capacity_ok = capacity_ok,
+                            seq = index,
+                        }
+                        table.insert(candidates, candidate)
                         if classify_search_result_type(value[4], item.hint) == "series" then
-                            table.insert(series_candidates, candidates[#candidates])
+                            table.insert(series_candidates, candidate)
                         end
                     end
                 end
             end
         end
 
-        local ranked_candidates = episode_num and #series_candidates > 0 and series_candidates or candidates
-        table.sort(ranked_candidates, function(a, b)
-            if a.score == b.score then return a.priority < b.priority end
-            return a.score > b.score
-        end)
+        local function filter_season(list, log_drops)
+            if not wanted_season then return list end
+            local filtered = {}
+            for _, candidate in ipairs(list) do
+                -- 第一季在多数片源里没有季标，允许未标季的候选作为第一季；
+                -- 第二季及以后仍要求季数完全一致。
+                if candidate.season == wanted_season
+                    or (candidate.season == nil and wanted_season == 1) then
+                    filtered[#filtered + 1] = candidate
+                elseif log_drops then
+                    match_debug("extra drop season mismatch: raw=%s season=%s wanted=%s",
+                        tostring(candidate.raw_title), tostring(candidate.season), tostring(wanted_season))
+                end
+            end
+            return filtered
+        end
 
-        local best = ranked_candidates[1]
+        local pool = filter_season(candidates, true)
+        if episode_num and #series_candidates > 0 then
+            local series_pool = filter_season(series_candidates)
+            if #series_pool > 0 then pool = series_pool end
+        end
+        if #pool == 0 then
+            callback(false)
+            return
+        end
+
+        -- 同一作品的不同播放源（bilibili/腾讯/…）先合并，避免被误判为同分冲突。
+        local function capacity_rank(value)
+            if value == true then return 2 end
+            if value == nil then return 1 end
+            return 0
+        end
+        local function extra_better(a, b)
+            if a.score ~= b.score then return a.score > b.score end
+            local a_rank, b_rank = capacity_rank(a.capacity_ok), capacity_rank(b.capacity_ok)
+            if a_rank ~= b_rank then return a_rank > b_rank end
+            if a.priority ~= b.priority then return a.priority < b.priority end
+            return a.seq < b.seq
+        end
+        local group_map, group_order = {}, {}
+        for _, candidate in ipairs(pool) do
+            local key = normalize_compare_title(candidate.raw_title) .. "\0" .. tostring(candidate.season or "?")
+            local existing = group_map[key]
+            if not existing then
+                group_map[key] = candidate
+                group_order[#group_order + 1] = key
+            elseif extra_better(candidate, existing) then
+                group_map[key] = candidate
+            end
+        end
+        local groups = {}
+        for _, key in ipairs(group_order) do groups[#groups + 1] = group_map[key] end
+
+        local function season_rank(candidate)
+            if not wanted_season then return 1 end
+            if candidate.season == wanted_season then return 2 end
+            if candidate.season == nil and wanted_season == 1 then return 1 end
+            return 0
+        end
+        table.sort(groups, function(a, b)
+            local a_rank, b_rank = season_rank(a), season_rank(b)
+            if a_rank ~= b_rank then return a_rank > b_rank end
+            if a.score ~= b.score then return a.score > b.score end
+            local a_cap, b_cap = capacity_rank(a.capacity_ok), capacity_rank(b.capacity_ok)
+            if a_cap ~= b_cap then return a_cap > b_cap end
+            if a.priority ~= b.priority then return a.priority < b.priority end
+            return a.seq < b.seq
+        end)
+        for index, group in ipairs(groups) do
+            if index > 8 then break end
+            match_debug("extra group #%d raw=%s season=%s score=%s priority=%s capacity=%s",
+                index, tostring(group.raw_title), tostring(group.season),
+                group.score and string.format("%.3f", group.score) or "nil",
+                tostring(group.priority), tostring(group.capacity_ok))
+        end
+
+        local best = groups[1]
         if not best then
+            match_debug("extra stop: no candidate")
+            callback(false)
+            return
+        end
+        -- 只有不同作品（不同标题）之间分数过近才算冲突
+        if groups[2] and season_rank(best) == season_rank(groups[2])
+            and groups[2].score >= SCORE_ACCEPT
+            and math.abs(best.score - groups[2].score) < SCORE_TIE_GAP then
+            match_debug("extra stop: conflict best=%s(%.3f) second=%s(%.3f)",
+                tostring(best.raw_title), best.score, tostring(groups[2].raw_title), groups[2].score)
             callback(false)
             return
         end
@@ -446,6 +789,8 @@ local function match_extra_anime(title, season_num, episode_num, callback)
         local category, id, source_id = value[4], value[5], value[7]
         local result_title, year = value[8], value[9]
         msg.info(("外部源自动匹配：%s（相似度 %.2f）"):format(tostring(result_title), best.score))
+        match_debug("extra selected: raw=%s source=%s category=%s episode=%s score=%.3f",
+            tostring(result_title), tostring(source_id), tostring(category), tostring(episode_num), best.score)
 
         if category == "电影" then
             -- 复用已有的外部电影处理逻辑，直接加载播放页弹幕。
@@ -479,16 +824,21 @@ local function match_anime_by_title()
         msg.error("无法解析媒体标题")
         return
     end
+    match_debug("title-match start title=%s season=%s episode=%s",
+        tostring(title), tostring(season_num), tostring(episode_num))
 
-    local function search_with_title(search_title)
+    local function search_with_title(search_title, fallback_title)
         -- 并发搜索多个 api_server，汇总候选后统一选择最佳匹配
-        local encoded_query = url_encode(search_title)
+        local query_title = add_season_to_search_title(search_title, season_num)
+        match_debug("title-match query=%s fallback=%s", tostring(query_title), tostring(fallback_title))
+        local encoded_query = url_encode(query_title)
         local servers = get_api_server_list(options.api_server)
 
         local matched = false
         local cancel_fn = nil
         local candidates = {}
         local candidate_seen = {}
+        local server_responses = {}
 
         local function build_args(server)
             local url = server .. "/api/v2/search/anime"
@@ -506,75 +856,188 @@ local function match_anime_by_title()
             if not data or not data.animes then
                 return
             end
-            for _, anime in ipairs(data.animes) do
-                local key = anime.bangumiId or anime.animeTitle
-                if key and not candidate_seen[tostring(key)] then
-                    candidate_seen[tostring(key)] = true
-                    table.insert(candidates, {
-                        anime = anime,
-                        server = server,
-                        result_type = classify_search_result_type(nil, anime.typeDescription, anime.type),
-                    })
-                end
-            end
+            server_responses[server] = data.animes
         end
 
         local function final_cb()
             if matched then return end
 
-            local best_match, best_server, best_score = nil, nil, -1
-            local target_title = search_title
-            if season_num and tonumber(season_num) > 1 then
-                target_title = search_title .. " 第" .. number_to_chinese(season_num) .. "季"
-            end
-            local scoring_candidates = candidates
-            if episode_num then
-                local series_candidates = {}
-                for _, candidate in ipairs(candidates) do
-                    if candidate.result_type == "series" then
-                        table.insert(series_candidates, candidate)
+            local wanted_season = season_num and tonumber(season_num) or nil
+            local server_rank = {}
+            for index, server in ipairs(servers) do server_rank[server] = index end
+            -- 按服务器配置顺序汇总去重，避免响应先后决定同一条目的归属。
+            for _, server in ipairs(servers) do
+                for _, anime in ipairs(server_responses[server] or {}) do
+                    local key = anime.bangumiId or anime.animeTitle
+                    if key and not candidate_seen[tostring(key)] then
+                        candidate_seen[tostring(key)] = true
+                        candidates[#candidates + 1] = {
+                            anime = anime,
+                            server = server,
+                            result_type = classify_search_result_type(nil, anime.typeDescription, anime.type),
+                        }
                     end
                 end
-                if #series_candidates > 0 then
-                    scoring_candidates = series_candidates
-                end
             end
+            -- 打分目标包含查询词本身以及可用的译名，避免单一语言文字相似度误判。
+            local target_norms = build_title_norms({ query_title, search_title })
 
-            for _, candidate in ipairs(scoring_candidates) do
+            local entries = {}
+            for index, candidate in ipairs(candidates) do
                 local anime = candidate.anime
-                local anime_title = tostring(anime.animeTitle or "")
-                anime_title = anime_title:gsub("^%s*(.-)%s*$", "%1")
-                    :gsub("%s*%(.-%)%s*$", "")
-                    :gsub("%s*（.-）%s*$", "")
-                    :gsub("%s*【.-】.*$", "")
-                local candidate_target = target_title
-                if season_num and anime_title:match("第一[季部]") and tonumber(season_num) == 1 then
-                    candidate_target = search_title .. " 第一季"
+                local raw_title = tostring(anime.animeTitle or "")
+                -- 季数必须从原始标题解析；打分使用规范化后的标题。
+                local score = score_title_norms(target_norms, { raw_title })
+                entries[#entries + 1] = {
+                    anime = anime,
+                    server = candidate.server,
+                    server_index = server_rank[candidate.server] or 99,
+                    result_type = candidate.result_type,
+                    raw_title = raw_title,
+                    season = extract_season_number(raw_title),
+                    score = score,
+                    seq = index,
+                }
+            end
+
+            local function filter_season(list)
+                if not wanted_season then return list end
+                local filtered = {}
+                for _, entry in ipairs(list) do
+                    -- 第一季允许未标季候选；第二季及以后要求季数完全一致。
+                    if entry.season == wanted_season
+                        or (entry.season == nil and wanted_season == 1) then
+                        filtered[#filtered + 1] = entry
+                    else
+                        match_debug("title-match drop season mismatch: raw=%s season=%s wanted=%s",
+                            tostring(entry.raw_title), tostring(entry.season), tostring(wanted_season))
+                    end
                 end
-                local score = jaro_winkler(candidate_target, anime_title)
-                msg.debug(("候选: %s -> 相似度 %.3f"):format(anime_title, score))
-                if score > best_score then
-                    best_score = score
-                    best_match = anime
-                    best_server = candidate.server
+                return filtered
+            end
+
+            local pool = filter_season(entries)
+            if episode_num then
+                local series_pool = {}
+                for _, entry in ipairs(pool) do
+                    if entry.result_type == "series" then series_pool[#series_pool + 1] = entry end
+                end
+                if #series_pool > 0 then pool = series_pool end
+            end
+
+            local group_map, group_order = {}, {}
+            for _, entry in ipairs(pool) do
+                local key = normalize_compare_title(entry.raw_title) .. "\0" .. tostring(entry.season or "?")
+                local existing = group_map[key]
+                if not existing then
+                    group_map[key] = entry
+                    group_order[#group_order + 1] = key
+                else
+                    local entry_score = entry.score or -1
+                    local existing_score = existing.score or -1
+                    if entry_score > existing_score
+                        or (entry_score == existing_score and entry.server_index < existing.server_index)
+                        or (entry_score == existing_score and entry.server_index == existing.server_index
+                            and entry.seq < existing.seq) then
+                        group_map[key] = entry
+                    end
                 end
             end
 
-            -- 英文标题可能对应中文条目，文字相似度本身会很低；当接口只返回
-            -- 一个候选时，直接采用该语义搜索结果。
-            local unique_non_chinese_match = not is_chinese(title) and #candidates == 1
-            if best_match and (best_score >= 0.75 or unique_non_chinese_match) then
+            local groups = {}
+            for _, key in ipairs(group_order) do
+                local entry = group_map[key]
+                entry.season_rank = 1
+                if wanted_season and entry.season == wanted_season then entry.season_rank = 2 end
+                groups[#groups + 1] = entry
+            end
+            table.sort(groups, function(a, b)
+                if a.season_rank ~= b.season_rank then return a.season_rank > b.season_rank end
+                if a.score ~= nil and b.score == nil then return true end
+                if a.score == nil and b.score ~= nil then return false end
+                if a.score ~= b.score then return a.score > b.score end
+                if a.server_index ~= b.server_index then return a.server_index < b.server_index end
+                return a.seq < b.seq
+            end)
+            for index, group in ipairs(groups) do
+                if index > 8 then break end
+                match_debug("title-match group #%d raw=%s season=%s rank=%s score=%s server=%s",
+                    index, tostring(group.raw_title), tostring(group.season), tostring(group.season_rank),
+                    group.score and string.format("%.3f", group.score) or "nil", tostring(group.server))
+            end
+
+            local best = groups[1]
+            local blocked = false
+            local no_usable = false
+            if not best then
+                no_usable = true
+            else
+                -- 不同作品之间分数过近才算冲突；同作品的多个来源已经合并。
+                local second = groups[2]
+                if second and best.score ~= nil and second.score ~= nil
+                    and best.season_rank == second.season_rank
+                    and second.score >= SCORE_ACCEPT
+                    and math.abs(best.score - second.score) < SCORE_TIE_GAP then
+                    match_debug("title-match stop: conflict best=%s(%.3f) second=%s(%.3f)",
+                        tostring(best.raw_title), best.score, tostring(second.raw_title), second.score)
+                    blocked = true
+                end
+                -- 只有可比较的分数才参与低置信度判断。
+                if not blocked and best.score ~= nil and best.score < SCORE_ACCEPT then
+                    -- 仅首次“译名查询”且非中文原名、唯一候选时保留语义搜索特例；
+                    -- 用英文原名重试时不放宽。
+                    local allow_unique = fallback_title ~= nil and fallback_title ~= search_title
+                        and not is_chinese(title) and #groups == 1
+                    if not allow_unique then
+                        match_debug("title-match stop: low_confidence best=%s(%.3f) allow_unique=%s",
+                            tostring(best.raw_title), best.score, tostring(allow_unique))
+                        blocked = true
+                    end
+                end
+                if not blocked and best.score == nil then
+                    -- 没有任何可比较的标题别名，无法确认相似度，不作为可用结果。
+                    match_debug("title-match no comparable score: best=%s", tostring(best.raw_title))
+                    no_usable = true
+                end
+            end
+
+            if best and not blocked and not no_usable then
                 matched = true
-                msg.info(("模糊匹配选中: %s (score=%.2f)"):format(best_match.animeTitle, best_score))
-                match_episode(best_match.animeTitle, best_match.bangumiId, episode_num, best_server,
-                    classify_search_result_type(nil, best_match.typeDescription, best_match.type))
+                msg.info(("模糊匹配选中: %s (score=%.2f)"):format(best.anime.animeTitle, best.score))
+                match_debug("title-match selected raw=%s score=%.3f server=%s episode=%s",
+                    tostring(best.raw_title), best.score, tostring(best.server), tostring(episode_num))
+                match_episode(best.anime.animeTitle, best.anime.bangumiId, episode_num, best.server,
+                    classify_search_result_type(nil, best.anime.typeDescription, best.anime.type))
                 if cancel_fn then pcall(cancel_fn) end
                 return
             end
 
+            if blocked then
+                -- 译名查询被低置信或冲突拦截时，允许用英文原名重试一次。
+                if fallback_title and fallback_title ~= search_title then
+                    msg.debug(("标题搜索存在冲突，回退原始关键词重试：%s"):format(fallback_title))
+                    match_debug("title-match retry original after blocked: %s", tostring(fallback_title))
+                    search_with_title(fallback_title)
+                else
+                    mp.commandv("script-message", "auto_load_fallback")
+                    match_debug("title-match final stop: blocked")
+                    msg.info("候选结果存在季数或相似度冲突，已静默结束自动匹配")
+                end
+                return
+            end
+
+            if fallback_title and fallback_title ~= search_title then
+                msg.debug(("标题搜索无可用结果，回退原始关键词：%s"):format(fallback_title))
+                match_debug("title-match retry original after no usable result: %s", tostring(fallback_title))
+                search_with_title(fallback_title)
+                return
+            end
+
+            match_debug("title-match fallthrough to extra fallback")
             match_extra_anime(title, season_num, episode_num, function(extra_matched)
                 if not extra_matched then
                     mp.commandv("script-message", "auto_load_fallback")
+                    match_debug("all paths failed: auto_load_fallback")
                     msg.info("没有找到合适的匹配结果")
                 end
             end)
@@ -587,7 +1050,7 @@ local function match_anime_by_title()
     -- 复用同一转换，避免英文名和中文条目之间的相似度误判。
     if not is_chinese(title) and type(get_tmdb_title_async) == "function" then
         get_tmdb_title_async(title, episode_num and "tv" or "movie", function(translated_title)
-            search_with_title(translated_title or title)
+            search_with_title(translated_title or title, translated_title and title or nil)
         end)
     else
         search_with_title(title)
@@ -612,6 +1075,16 @@ local function is_background_search_item_series(item)
     return classify_search_result_type(nil, item.hint, item.auto_type) == "series"
 end
 
+local function background_item_title(item)
+    local value = item and item.value
+    if type(value) == "table" and value[3] == "get-extra-event" then
+        return tostring(value[8] or item.title or "")
+    elseif type(value) == "table" and value[3] == "search-episodes-event" then
+        return tostring(value[4] or item.title or "")
+    end
+    return tostring(item and item.title or "")
+end
+
 -- 以手动选集方式打开后台搜索到的剧集列表。
 local function open_ambiguous_episode_menu(item)
     local value = item.value
@@ -625,9 +1098,226 @@ local function open_ambiguous_episode_menu(item)
     end
 end
 
--- 从与手动搜索完全相同的结果列表中选择可直接加载的条目。
--- 有集数时优先剧集；没有剧集结果时回退到原顺序中的首个条目。
-local function select_background_search_item(items, episode_num, episode_unknown)
+-- 纯选择逻辑：把手动搜索得到的原始条目整理成排好序的候选组。
+-- 返回 groups, best, blocked；blocked=true 表示低置信或不同作品冲突，应静默结束。
+local function evaluate_background_candidates(items, episode_num, season_num, target_title, target_aliases)
+    local wanted_season = season_num and tonumber(season_num) or nil
+    local wanted_episode = episode_num and tonumber(episode_num) or nil
+    match_debug("background start title=%s season=%s episode=%s items=%d",
+        tostring(target_title), tostring(wanted_season), tostring(wanted_episode), #(items or {}))
+    local server_rank = {}
+    for index, server in ipairs(get_api_server_list(options.api_server)) do
+        server_rank[server] = index
+    end
+
+    local aliases = {}
+    if target_title and target_title ~= "" then aliases[#aliases + 1] = target_title end
+    for _, alias in ipairs(target_aliases or {}) do aliases[#aliases + 1] = alias end
+    local target_norms = build_title_norms(aliases)
+    -- 目标标题的身份核心（忽略空格差异），用于识别“就是目标作品本身”的候选。
+    -- 中英混排标题（如 "罗小黑战记2 The Legend of Hei 2 (2025)"）还会把开头
+    -- 连续的非 ASCII 主标题（"罗小黑战记2"）作为另一个核心，英文副标题不影响
+    -- 对中文主标题的精确识别。
+    local target_cores, target_core_seen = {}, {}
+    local function add_target_core(value)
+        local core = normalize_compare_title(value or ""):gsub("%s+", "")
+        if core ~= "" and not target_core_seen[core] then
+            target_core_seen[core] = true
+            target_cores[#target_cores + 1] = core
+        end
+    end
+    add_target_core(target_title)
+    local leading_cjk = tostring(target_title or ""):match("^([^A-Za-z]+)")
+    if leading_cjk then
+        leading_cjk = leading_cjk:gsub("[%s：:%-—·]+$", "")
+        if leading_cjk ~= "" then add_target_core(leading_cjk) end
+    end
+
+    local all_candidates = {}
+    for index, item in ipairs(items or {}) do
+        if is_background_search_item_actionable(item) then
+            local value = item.value
+            local raw_title = background_item_title(item)
+            local is_extra = type(value) == "table" and value[3] == "get-extra-event"
+            local capacity_ok = nil
+            if is_extra and wanted_episode and item.series_site == tostring(value[7] or "") then
+                local count = tonumber(item.series_episode_count or 0)
+                if count > 0 then capacity_ok = count >= wanted_episode end
+            end
+            local candidate = {
+                item = item,
+                raw_title = raw_title,
+                core = normalize_compare_title(raw_title),
+                season = extract_season_number(raw_title),
+                is_extra = is_extra,
+                is_series = is_background_search_item_series(item),
+                kind_rank = is_extra and 1 or 0,
+                capacity_ok = capacity_ok,
+                priority = is_extra and (SOURCE_PRIORITY[tostring(value[7] or "")] or 99) or 0,
+                server_rank = (not is_extra) and (server_rank[value[6]] or 99) or 0,
+                query_order = tonumber(item.query_order) or 0,
+                seq = index,
+            }
+            candidate.score = score_title_norms(target_norms, { raw_title })
+            all_candidates[#all_candidates + 1] = candidate
+        end
+    end
+
+    local function filter_season(list)
+        if not wanted_season then return list end
+        local filtered = {}
+        for _, candidate in ipairs(list) do
+            -- 第一季允许未标季候选（很多片源的第一季不带季标）；
+            -- 第二季及以后只接受季数完全相同的候选，未标季或其他季都排除。
+            if candidate.season == wanted_season
+                or (candidate.season == nil and wanted_season == 1) then
+                filtered[#filtered + 1] = candidate
+            else
+                match_debug("background drop season mismatch: raw=%s season=%s wanted=%s",
+                    tostring(candidate.raw_title), tostring(candidate.season), tostring(wanted_season))
+            end
+        end
+        return filtered
+    end
+
+    local pool = filter_season(all_candidates)
+    if #pool == 0 then
+        -- 没有季数匹配的候选：本路径没有可自动加载的结果，继续后续回退
+        return {}, nil, false
+    end
+
+    if episode_num then
+        local series_pool = {}
+        for _, candidate in ipairs(pool) do
+            if candidate.is_series then series_pool[#series_pool + 1] = candidate end
+        end
+        if #series_pool > 0 then pool = series_pool end
+    end
+
+    -- 来源优先级：外部源优先（bilibili1→imgo→qq→qiyi→youku），
+    -- 其后自建/配置 API（按服务器配置顺序）。仅作同分/同作品时的次序。
+    local function source_less(a, b)
+        if a.kind_rank ~= b.kind_rank then return a.kind_rank > b.kind_rank end
+        if a.kind_rank == 0 then
+            if a.server_rank ~= b.server_rank then return a.server_rank < b.server_rank end
+            if a.query_order ~= b.query_order then return a.query_order < b.query_order end
+        else
+            if a.priority ~= b.priority then return a.priority < b.priority end
+        end
+        return a.seq < b.seq
+    end
+
+    local function capacity_rank(value)
+        if value == true then return 2 end
+        if value == nil then return 1 end
+        return 0
+    end
+
+    -- 同作品多来源代表选择：外部源优先；同为外部源时先比标题匹配度，
+    -- 同分时优先有“已验证集数足够”的来源，再按外部源优先级；同为 API
+    -- 时按服务器配置顺序。
+    local function representative_better(a, b)
+        if a.kind_rank ~= b.kind_rank then return a.kind_rank > b.kind_rank end
+        if a.kind_rank == 1 then
+            if a.score ~= nil and b.score == nil then return true end
+            if a.score == nil and b.score ~= nil then return false end
+            if a.score ~= b.score then return a.score > b.score end
+            local a_rank, b_rank = capacity_rank(a.capacity_ok), capacity_rank(b.capacity_ok)
+            if a_rank ~= b_rank then return a_rank > b_rank end
+        end
+        return source_less(a, b)
+    end
+
+    -- 同一作品的不同来源先合并为一个组：不算冲突，按固定优先级选代表。
+    local group_map, group_order = {}, {}
+    for _, candidate in ipairs(pool) do
+        local key = (candidate.core ~= "" and candidate.core or ascii_lower(candidate.raw_title))
+            .. "\0" .. tostring(candidate.season or "?")
+        local existing = group_map[key]
+        if not existing then
+            group_map[key] = candidate
+            group_order[#group_order + 1] = key
+        elseif representative_better(candidate, existing) then
+            group_map[key] = candidate
+        end
+    end
+
+    local groups = {}
+    for _, key in ipairs(group_order) do
+        local candidate = group_map[key]
+        candidate.season_rank = 1
+        if wanted_season and candidate.season == wanted_season then candidate.season_rank = 2 end
+        candidate.core_nospace = (candidate.core or ""):gsub("%s+", "")
+        groups[#groups + 1] = candidate
+    end
+
+    local function rank_less(a, b)
+        if a.score ~= nil and b.score == nil then return true end
+        if a.score == nil and b.score ~= nil then return false end
+        if a.score ~= b.score then return a.score > b.score end
+        return source_less(a, b)
+    end
+    table.sort(groups, function(a, b)
+        if a.season_rank ~= b.season_rank then return a.season_rank > b.season_rank end
+        if rank_less(a, b) then return true end
+        if rank_less(b, a) then return false end
+        return a.seq < b.seq
+    end)
+    for index, group in ipairs(groups) do
+        if index > 8 then break end
+        local source_id = group.item and group.item.value and (group.is_extra and group.item.value[7] or group.item.value[6])
+        match_debug("background group #%d raw=%s season=%s rank=%s score=%s kind=%s source=%s capacity=%s",
+            index, tostring(group.raw_title), tostring(group.season), tostring(group.season_rank),
+            group.score and string.format("%.3f", group.score) or "nil",
+            group.is_extra and "extra" or "api", tostring(source_id), tostring(group.capacity_ok))
+    end
+
+    local best = groups[1]
+    if not best then return groups, nil, false end
+    -- 候选身份核心与目标核心完全一致（忽略空格差异）时，它就是目标作品本身，
+    -- 不应被“分数接近的其他作品”按冲突拦截。典型例子：目标
+    -- “罗小黑战记 2 (2025)”的最优外部候选“罗小黑战记2”，与第一部“罗小黑战记”
+    -- 的分数差只有 0.028，但后者明显是不同的作品（续集编号不同）。
+    local best_exact = false
+    for _, core in ipairs(target_cores) do
+        if best.core_nospace ~= "" and best.core_nospace == core then
+            best_exact = true
+            break
+        end
+    end
+
+    -- 低置信度只对“可比较的分数”生效；跨语言不可比时 score 为 nil，不参与门槛。
+    local low_confidence = best.score ~= nil and best.score < SCORE_ACCEPT
+    local unique_non_chinese = not is_chinese(target_title or "") and #groups == 1
+    if low_confidence and not unique_non_chinese and not best_exact then
+        match_debug("background stop: low_confidence best=%s(%.3f) unique_non_chinese=%s",
+            tostring(best.raw_title), best.score, tostring(unique_non_chinese))
+        return groups, nil, true
+    end
+
+    -- 不同作品之间分数过近才算冲突；同一作品的多个来源已经合并。
+    local second = groups[2]
+    if not best_exact and second and best.score ~= nil and second.score ~= nil
+        and best.season_rank == second.season_rank
+        and second.score >= SCORE_ACCEPT
+        and math.abs(best.score - second.score) < SCORE_TIE_GAP then
+        match_debug("background stop: conflict best=%s(%.3f) second=%s(%.3f)",
+            tostring(best.raw_title), best.score, tostring(second.raw_title), second.score)
+        return groups, nil, true
+    end
+
+    match_debug("background selected raw=%s score=%s source=%s capacity=%s exact=%s",
+        tostring(best.raw_title), best.score and string.format("%.3f", best.score) or "nil",
+        tostring(best.is_extra and best.item.value[7] or best.item.value[6]), tostring(best.capacity_ok),
+        tostring(best_exact))
+    return groups, best, false
+end
+
+local function select_background_search_item(items, episode_num, episode_unknown, season_num, target_title, target_aliases)
+    local groups, best, blocked = evaluate_background_candidates(items, episode_num, season_num, target_title, target_aliases)
+    if blocked then return false, true end
+    if not best then return false, false end
+
     local function select_item(item)
         if not is_background_search_item_actionable(item) then return false end
 
@@ -636,7 +1326,8 @@ local function select_background_search_item(items, episode_num, episode_unknown
         local ambiguous_action = ambiguous and get_auto_match_ambiguous_action() or nil
 
         -- menu 直接打开剧集列表；skip/first 交给下层根据实际集数判断，
-        -- 单集剧集仍然可以正常自动加载。
+        -- 单集剧集仍然可以正常自动加载。自动匹配时 get_auto_match_ambiguous_action
+        -- 已把 menu 降级为 skip，因此这里不会弹出菜单。
         if ambiguous_action == "menu" then
             open_ambiguous_episode_menu(item)
             return true
@@ -658,27 +1349,19 @@ local function select_background_search_item(items, episode_num, episode_unknown
         return true
     end
 
-    if episode_num then
-        for _, item in ipairs(items or {}) do
-            if is_background_search_item_series(item) and select_item(item) then
-                return true
-            end
-        end
+    for _, candidate in ipairs(groups) do
+        if select_item(candidate.item) then return true, false end
     end
-    for _, item in ipairs(items or {}) do
-        if select_item(item) then
-            return true
-        end
-    end
-    return false
+    return false, false
 end
 
 -- 自动匹配统一复用手动搜索的结果；整个过程不打开搜索菜单。
 local function match_anime(on_failed, skip_background)
     if AUTO_MATCHING then
         AUTO_MATCHING_STAGE = "matching"
+        AUTO_MATCH_FAILURE_TEXT = nil
     end
-    local title, _, episode_num = parse_title()
+    local title, season_num, episode_num = parse_title()
     if not title then
         if on_failed then
             on_failed()
@@ -688,6 +1371,9 @@ local function match_anime(on_failed, skip_background)
         end
         return
     end
+    match_debug("start title=%s season=%s episode=%s skip_background=%s auto=%s",
+        tostring(title), tostring(season_num), tostring(episode_num),
+        tostring(skip_background), tostring(AUTO_MATCHING))
 
     -- 自动匹配开始查询时给出状态提示；手动搜索入口不调用此函数。
     -- 通过统一提示函数检查当前自动匹配开关，避免用户关闭开关后，
@@ -697,22 +1383,87 @@ local function match_anime(on_failed, skip_background)
     local episode_unknown = auto_match_episode_unknown()
 
     if not skip_background and type(search_anime_background) == "function" then
-        search_anime_background(title, function(items)
+        local search_title = add_season_to_search_title(title, season_num)
+        match_debug("background search_title=%s", tostring(search_title))
+        local function accept_background_results(items, _, search_queries)
+            local wanted_season = tonumber(season_num)
+            local wanted_episode = tonumber(episode_num)
+            local has_compatible = false
+            local has_usable = false
+            for _, item in ipairs(items or {}) do
+                if is_background_search_item_actionable(item) then
+                    local item_season = extract_season_number(background_item_title(item))
+                    local season_ok = not wanted_season or item_season == wanted_season
+                        or (item_season == nil and wanted_season == 1)
+                    if season_ok then
+                        has_compatible = true
+                        -- 外部候选已明确给出该条目总集数且少于请求集数时，这个候选
+                        -- 标题不可能提供当前集，不能让它截断候选搜索；继续尝试更短
+                        -- 的候选标题（例如去掉配音/版本标签）。集数未知的条目不受此限。
+                        local value = item.value
+                        local is_extra = type(value) == "table" and value[3] == "get-extra-event"
+                        local capacity_insufficient = false
+                        if is_extra and wanted_episode then
+                            local count = tonumber(item.series_episode_count or 0)
+                            if count > 0 and count < wanted_episode then
+                                capacity_insufficient = true
+                            end
+                        end
+                        if not capacity_insufficient then
+                            has_usable = true
+                            break
+                        end
+                    end
+                end
+            end
+            if not has_usable then
+                if has_compatible then
+                    match_debug("background candidate rejected: all compatible external items lack episode=%s",
+                        tostring(wanted_episode))
+                else
+                    match_debug("background candidate rejected: no season=%s compatible item", tostring(season_num))
+                end
+                return false
+            end
+            -- 结果里虽有季数/集数上可用的条目，但低置信或存在冲突时仍不能在此
+            -- 截断候选缩短：只有真正能选出一个可加载的最佳条目才接受当前候选，
+            -- 否则继续尝试更短的候选标题，全部试完才交给后续回退报告未找到。
+            local _, best = evaluate_background_candidates(items, episode_num, season_num, title, search_queries)
+            if not best then
+                match_debug("background candidate rejected: no selectable best, continue shortening")
+                return false
+            end
+            return true
+        end
+        search_anime_background(search_title, function(items, candidate_title, search_queries)
+            match_debug("background callback candidate=%s queries=%s items=%d",
+                tostring(candidate_title), table.concat(search_queries or {}, " | "), #(items or {}))
             if type(cache_anime_search_results) == "function" then
                 cache_anime_search_results(title, items)
             end
-            if select_background_search_item(items, episode_num, episode_unknown) then
+            local selected, blocked = select_background_search_item(items, episode_num, episode_unknown,
+                season_num, title, search_queries)
+            if selected then
                 msg.info("后台手动搜索已自动关联弹幕")
                 return
             end
 
+            if blocked then
+                mp.commandv("script-message", "auto_load_fallback")
+                match_debug("background path stopped: low confidence/conflict")
+                msg.info("后台候选结果低置信或存在冲突，已静默结束自动匹配")
+                return
+            end
+
             if on_failed then
+                match_debug("background no usable candidate -> hash/filename fallback")
                 on_failed()
             else
                 -- 没有可直接加载的外部条目时，保留原有弹弹 Play 标题匹配兜底。
+                match_debug("background no usable candidate -> title match fallback")
                 match_anime_by_title()
             end
-        end)
+        end, nil, nil, accept_background_results)
         return
     end
 
@@ -744,28 +1495,16 @@ local function match_file(file_path, file_name, callback)
         end
     end
 
-    if hash then msg.info('hash:', hash) end
-
-    local title, season_num, episode_num = parse_title()
-    if title and episode_num then
-        if season_num then
-            file_name = title .. " S" .. season_num .. "E" .. episode_num
-        else
-            file_name = title .. " E" .. episode_num
-        end
-    else
-        file_name = title
+    if not hash then
+        if callback then pcall(callback, "无法计算文件哈希") end
+        return
     end
+    msg.info('hash:', hash)
 
     local servers = get_api_server_list(options.api_server)
 
     local matched = false
     local cancel_fn = nil
-    local episode_unknown = auto_match_episode_unknown()
-    local ambiguous_action = episode_unknown and get_auto_match_ambiguous_action() or nil
-    -- 标题无集数且目录无历史时，先确认是否存在精确哈希匹配。
-    -- first 模式不需要探测，保持原有的快速路径。
-    local probe_hash_only = episode_unknown and ambiguous_action ~= "first" and hash ~= nil
 
     local function apply_match(match, server)
         DANMAKU.anime = match.animeTitle
@@ -773,51 +1512,7 @@ local function match_file(file_path, file_name, callback)
         set_episode_id(match.episodeId, nil, server)
     end
 
-    -- 文件名匹配到的第一集仍然可能是默认第一集；先确认该条目是否真的只有一集。
-    local function resolve_ambiguous_match(match, server)
-        local bangumi_id = match.animeId or match.bangumiId
-        local function stop_without_loading()
-            if ambiguous_action == "menu" and bangumi_id then
-                enter_auto_match_episode_menu()
-                mp.commandv("script-message", "search-episodes-event",
-                    match.animeTitle, tostring(bangumi_id), server)
-            else
-                finish_auto_match_ambiguous()
-            end
-            if callback then pcall(callback) end
-        end
-
-        if not bangumi_id then
-            stop_without_loading()
-            return
-        end
-        local args = make_danmaku_request_args("GET", server .. "/api/v2/bangumi/" .. bangumi_id)
-        if not args then
-            stop_without_loading()
-            return
-        end
-        call_cmd_async(args, function(error, json)
-            local detail = (not error) and utils.parse_json(json) or nil
-            local numeric_count = 0
-            if detail and detail.bangumi and detail.bangumi.episodes then
-                for _, episode in ipairs(detail.bangumi.episodes) do
-                    if tonumber(episode.episodeNumber) then
-                        numeric_count = numeric_count + 1
-                    end
-                end
-            end
-            -- 只有明确查到一集正片时才按单集剧集直接加载；
-            -- 查询失败或集数信息缺失时仍按歧义处理，避免又猜第一集。
-            if numeric_count == 1 then
-                apply_match(match, server)
-                if callback then pcall(callback) end
-            else
-                stop_without_loading()
-            end
-        end)
-    end
-
-    local function handle_response(server, err, out, exact_hash_only)
+    local function handle_response(server, err, out)
         if matched then return end
         if err then
             msg.debug(("match failed for %s: %s"):format(server, tostring(err)))
@@ -832,64 +1527,26 @@ local function match_file(file_path, file_name, callback)
         matched = true
         if cancel_fn then pcall(cancel_fn) end
 
-        -- hashOnly 命中就是文件内容精确匹配，不管第几集都直接采用。
-        if exact_hash_only then
-            apply_match(match, server)
-            if callback then pcall(callback) end
-            return
-        end
-
-        local match_type = classify_search_result_type(nil, match.typeDescription, match.type)
-        local episode_id = tonumber(match.episodeId)
-        local episode_index = episode_id and (episode_id % 1000) or nil
-        -- 文件名匹配到第一集（或无法判断集数）时才可能是默认第一集；
-        -- 匹配到其它集数时，说明文件名已经明确指向该集，直接采用。
-        if ambiguous_action and ambiguous_action ~= "first" and match_type == "series"
-            and (episode_index == nil or episode_index <= 1) then
-            resolve_ambiguous_match(match, server)
-            return
-        end
-
+        -- 只发送 hashOnly：命中即文件内容精确匹配，不做任何文件名兜底。
         apply_match(match, server)
         if callback then pcall(callback) end
     end
 
-    local function run_requests(mode, exact_hash_only, on_no_match)
-        local function build_args(server)
-            local url = server .. "/api/v2/match"
-            return make_danmaku_request_args("POST", url, { ["Content-Type"] = "application/json" }, {
-                fileName = file_name,
-                fileHash = hash or "a1b2c3d4e5f67890abcd1234ef567890",
-                matchMode = mode
-            })
-        end
-
-        local function final_cb()
-            if matched then return end
-            if on_no_match then pcall(on_no_match) end
-        end
-
-        cancel_fn = parallel_requests(servers, build_args, function(server, err, out)
-            handle_response(server, err, out, exact_hash_only)
-        end, final_cb, { concurrency = 5, per_request_timeout = 60 })
+    match_debug("hashOnly request hash=%s", tostring(hash))
+    local function build_args(server)
+        local url = server .. "/api/v2/match"
+        return make_danmaku_request_args("POST", url, { ["Content-Type"] = "application/json" }, {
+            fileName = file_name,
+            fileHash = hash,
+            matchMode = "hashOnly"
+        })
     end
 
-    local function run_filename_matching()
-        run_requests("hashAndFileName", false, function()
-            if matched then return end
-            -- 哈希优先后还要继续标题搜索，不能在这里提前显示“自动匹配未找到弹幕”。
-            if not (episode_unknown and ambiguous_action ~= "first") then
-                mp.commandv("script-message", "auto_load_fallback")
-            end
-            if callback then pcall(callback, "没有找到hash匹配的剧集") end
-        end)
-    end
-
-    if probe_hash_only then
-        run_requests("hashOnly", true, run_filename_matching)
-    else
-        run_filename_matching()
-    end
+    cancel_fn = parallel_requests(servers, build_args, handle_response, function()
+        if matched then return end
+        match_debug("hashOnly no exact match")
+        if callback then pcall(callback, "没有找到hash匹配的剧集") end
+    end, { concurrency = 5, per_request_timeout = 60 })
 end
 
 -- 异步获取弹幕数据
@@ -1164,86 +1821,60 @@ end
 function get_danmaku_with_hash(file_name, file_path)
     if AUTO_MATCHING then
         AUTO_MATCHING_STAGE = "matching"
+        AUTO_MATCH_FAILURE_TEXT = nil
         show_auto_match_status("自动搜索匹配弹幕中...", 30)
     end
     local title, season_num, episode_num = parse_title()
 
-    local function run_hash_matching()
-        if type(MD5) ~= "table" or not MD5.sum then
-            msg.warn("MD5 模块不支持 Lua 5.1，回退到文件名匹配")
-            match_anime(nil, true)
+    -- after_background_failure=true 表示后台候选搜索已经失败过，哈希未命中后
+    -- 只做标题匹配兜底，不再重复后台搜索；false/nil 表示哈希是“本地文件标题
+    -- 无法确定集数时先做的精确探测”，未命中后必须继续完整的后台候选搜索，
+    -- 不能跳过候选缩短（否则只剩完整长标题的单次 API/外部源查询）。
+    local function run_hash_matching(after_background_failure)
+        local function fallback_to_title_match()
+            match_anime(nil, after_background_failure == true)
+        end
+        -- 只对本地文件做 hashOnly 精确探测：协议流/转码/分片的前 16MB 不代表
+        -- 原始文件，下载临时片段耗时且几乎不可能命中；hashOnly 也不会让服务端
+        -- 退回按文件名猜，因此不再使用 hashAndFileName。
+        if is_protocol(file_path) or type(MD5) ~= "table" or not MD5.sum then
+            fallback_to_title_match()
             return
         end
-        if is_protocol(file_path) then
-            set_danmaku_button()
-            local temp_file = "temp-" .. PID .. ".mp4"
-            local arg = {
-                "curl",
-                "--connect-timeout",
-                "10",
-                "--max-time",
-                "30",
-                "--range",
-                "0-16777215",
-                "--user-agent",
-                options.user_agent,
-                "--output",
-                utils.join_path(DANMAKU_PATH, temp_file),
-                "-L",
-                file_path,
-            }
-
-            if options.proxy ~= "" then
-                table.insert(arg, '-x')
-                table.insert(arg, options.proxy)
+        local dir = get_parent_directory(file_path)
+        local excluded_path = utils.parse_json(options.excluded_path)
+        if PLATFORM == "windows" then
+            for i, path in pairs(excluded_path) do
+                excluded_path[i] = path:gsub("/", "\\")
             end
-
-            call_cmd_async(arg, function(error)
-                file_path = utils.join_path(DANMAKU_PATH, temp_file)
-
-                match_file(file_path, file_name, function(error)
-                    if error then
-                        msg.error(error)
-                        msg.info("尝试通过解析文件名获取弹幕")
-                        match_anime(nil, true)
-                    end
-                end)
-            end)
-        else
-            local dir = get_parent_directory(file_path)
-            local excluded_path = utils.parse_json(options.excluded_path)
-            if PLATFORM == "windows" then
-                for i, path in pairs(excluded_path) do
-                    excluded_path[i] = path:gsub("/", "\\")
-                end
-            end
-            if contains_any(excluded_path, dir) then
-                match_anime(nil, true)
-                return
-            end
-            match_file(file_path, file_name, function(error)
-                if error then
-                    msg.error(error)
-                    msg.info("尝试通过解析文件名获取弹幕")
-                    match_anime(nil, true)
-                end
-            end)
         end
+        if contains_any(excluded_path, dir) then
+            fallback_to_title_match()
+            return
+        end
+        match_file(file_path, file_name, function(error)
+            if error then
+                msg.error(error)
+                msg.info("尝试通过解析文件名获取弹幕")
+                fallback_to_title_match()
+            end
+        end)
     end
 
     if title then
         local current_path = mp.get_property("path") or file_path
         local disc_media = is_disc_media_path(current_path) or is_disc_media_path(file_path)
-        if not disc_media and auto_match_episode_unknown()
+        local can_hash = not is_protocol(file_path) and type(MD5) == "table" and MD5.sum ~= nil
+        if can_hash and not disc_media and auto_match_episode_unknown()
             and get_auto_match_ambiguous_action() ~= "first" then
-            -- 普通视频标题无法确定集数且目录无历史时，先确认是否存在精确哈希匹配，
+            -- 本地文件标题无法确定集数且目录无历史时，先确认是否存在精确哈希匹配，
             -- 避免标题搜索得到的“第一集”结论覆盖掉精确的非第一集结果。
-            run_hash_matching()
+            run_hash_matching(false)
         else
-            -- 光盘/镜像和其他情况保持原顺序：先标题搜索，失败后再哈希兜底。
-            match_anime(run_hash_matching)
+            -- 其余情况先标题搜索；本地文件失败后再用精确哈希兜底。
+            match_anime(can_hash and function() run_hash_matching(true) end or nil)
         end
     else
-        run_hash_matching()
+        run_hash_matching(false)
     end
 end

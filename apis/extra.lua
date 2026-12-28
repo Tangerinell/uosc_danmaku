@@ -27,7 +27,6 @@ local function call_async_with_timeout(args, timeout, callback)
         if cancelled then return end
         callback(err, stdout or "")
     end
-
     abort = call_cmd_async(args, finish)
     local function cancel()
         if finished then return end
@@ -205,6 +204,25 @@ local function get_number(cat, id, site)
     return nil
 end
 
+-- 查询同一个 360 条目在各站点登记的集数，用于当前站点缺集时切换其他站点。
+local function get_allupinfo(cat, id, site)
+    local url = string.format("https://api.web.360kan.com/v1/detail?cat=%s&id=%s&site=%s", cat, id, site)
+    local res = mp.command_native({
+        name = "subprocess",
+        args = { "curl", "-s", url },
+        capture_stdout = true,
+        capture_stderr = true,
+    })
+    if not res or not res.status or res.status ~= 0 then
+        return nil
+    end
+    local result = utils.parse_json(res.stdout)
+    if result and result.data and result.data.allupinfo then
+        return result.data.allupinfo
+    end
+    return nil
+end
+
 -- 使用 /v1/detail 分批获取集数（每批最多200集）
 local function get_episodes_v1(cat, id, site, number)
     if not number or tonumber(number) == 0 then
@@ -324,6 +342,9 @@ function get_details(class, id, site, title, year, number, episodenum, auto_sele
     elseif class == "动漫" then
         cat = 4
     end
+    msg.debug(("[match] extra get_details title=%s class=%s id=%s site=%s episode=%s auto=%s")
+        :format(tostring(title), tostring(class), tostring(id), tostring(site),
+            tostring(episodenum), tostring(auto_select_first)))
 
     local items = {}
     local episodes = nil
@@ -384,18 +405,67 @@ function get_details(class, id, site, title, year, number, episodenum, auto_sele
         end
     end
 
+    local function try_other_sites_for_episode()
+        if not episodenum or (cat ~= 2 and cat ~= 4) then return false end
+        local wanted = tonumber(episodenum)
+        if not wanted then return false end
+        local allupinfo = get_allupinfo(cat, id, site)
+        if not allupinfo then
+            msg.debug("[match] extra allupinfo unavailable for id=" .. tostring(id))
+            return false
+        end
+        local counts = {}
+        for _, name in ipairs({ "bilibili1", "imgo", "qq", "qiyi", "youku" }) do
+            counts[#counts + 1] = name .. "=" .. tostring(allupinfo[name] or 0)
+        end
+        msg.debug("[match] extra allupinfo: " .. table.concat(counts, " "))
+        for _, alt_site in ipairs({ "bilibili1", "imgo", "qq", "qiyi", "youku" }) do
+            if alt_site ~= site and tonumber(allupinfo[alt_site] or 0) >= wanted then
+                msg.debug(("[match] extra trying alternate site=%s for episode=%d"):format(alt_site, wanted))
+                local alt_episodes = get_episodes_v2(cat, id, alt_site)
+                if alt_episodes then
+                    for _, ep in ipairs(alt_episodes) do
+                        if tonumber(ep.index) == wanted then
+                            msg.info("当前站点无第" .. tostring(wanted) .. "集，自动改用同一条目的 "
+                                .. tostring(alt_site) .. " 源")
+                            load_extra_danmaku(ep.url, ep.index, number, class, id, alt_site, title, year)
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+        msg.debug("[match] extra no alternate site has episode=" .. tostring(wanted))
+        return false
+    end
+
+    msg.debug(("[match] extra episode list: site=%s rows=%s requested=%s")
+        :format(tostring(site), tostring(episode_rows and #episode_rows or 0), tostring(episodenum)))
     if episode_rows and #episode_rows > 0 then
         if episodenum then
             for _, ep in ipairs(episode_rows) do
                 if tonumber(ep.index) == tonumber(episodenum) then
+                    msg.debug(("[match] extra episode hit: site=%s index=%s"):format(tostring(site), tostring(ep.index)))
                     load_extra_danmaku(ep.url, ep.index, number, class, id, site, title, year)
                     return
                 end
             end
+            -- 明确指定的集数在该源里不存在时，绝不能回退到第一集，否则会把
+            -- “第2话”错记成“第1话”。自动流程先尝试同一条目的其他站点，
+            -- 都找不到再按未匹配结束；手动流程给出提示。
+            if auto_select_first then
+                msg.debug(("[match] extra requested episode=%s not found in site=%s rows=%d; trying other sites")
+                    :format(tostring(episodenum), tostring(site), #episode_rows))
+                if try_other_sites_for_episode() then return end
+                report_auto_failure()
+            else
+                show_message("该弹幕源没有第" .. tostring(episodenum) .. "集", 3)
+            end
+            return
         end
 
         -- 自动匹配不能把后台搜索流程切换成手动选集；没有明确集数时按歧义策略处理。
-        -- 单集剧集没有选集歧义，仍然直接加载；有明确集数但站点不存在时也使用第一集兜底。
+        -- 单集剧集没有选集歧义，仍然直接加载。
         if auto_select_first then
             local series_with_multiple_episodes = (cat == 2 or cat == 4) and #episode_rows > 1
             if ambiguous_action == "skip" and series_with_multiple_episodes then
@@ -431,6 +501,9 @@ function get_details(class, id, site, title, year, number, episodenum, auto_sele
                 },
             })
         end
+    end
+    if (not episode_rows or #episode_rows == 0) and episodenum and auto_select_first then
+        if try_other_sites_for_episode() then return end
     end
     if #items > 0 then
         if uosc_available and not episodenum and show_menu then
@@ -499,6 +572,8 @@ local function search_query(query, class)
                             table.insert(items, {
                                 title = item.titleTxt,
                                 hint = item.cat_name .. " | " .. item.year .. " | 来源：" .. source_name,
+                                series_site = item.seriesSite,
+                                series_episode_count = (item.seriesPlaylinks and #item.seriesPlaylinks) or 0,
                                 value = {
                                     "script-message-to",
                                     mp.get_script_name(),
@@ -552,6 +627,8 @@ local function search_query_async(query, class, callback)
                                 table.insert(items, {
                                     title = item.titleTxt,
                                     hint = item.cat_name .. " | " .. item.year .. " | 来源：" .. source_name,
+                                    series_site = item.seriesSite,
+                                    series_episode_count = (item.seriesPlaylinks and #item.seriesPlaylinks) or 0,
                                     value = {
                                         "script-message-to", mp.get_script_name(), "get-extra-event",
                                         item.cat_name, item.en_id, item.playlinks[source_id], source_id,
@@ -591,8 +668,20 @@ function get_extra_search_items_async(name, class, callback)
     menu.cmd = { "script-message-to", mp.get_script_name(), "search-anime-event" }
 
     local items, seen = {}, {}
+    -- 返回给弹弹 Play API 的候选关键词。英文标题先尝试 TMDB 返回的
+    -- 中文名，同时保留原始标题，避免翻译服务失败或自建库只收录英文名时
+    -- 丢失本来可以命中的结果。
+    local search_queries, query_seen = {}, {}
+    local function add_search_query(query)
+        query = tostring(query or ""):gsub("^%s*(.-)%s*$", "%1")
+        if query ~= "" and not query_seen[query] then
+            query_seen[query] = true
+            table.insert(search_queries, query)
+        end
+    end
     local function finish()
-        callback(items)
+        if #search_queries == 0 then add_search_query(name) end
+        callback(items, search_queries)
     end
     local function add_results(query, classes, done)
         local remaining = #classes
@@ -605,21 +694,38 @@ function get_extra_search_items_async(name, class, callback)
             end)
         end
     end
+    local function add_results_for_queries(queries, classes, done)
+        local remaining = #queries
+        if remaining == 0 then done(); return end
+        for _, query in ipairs(queries) do
+            add_results(query, classes, function()
+                remaining = remaining - 1
+                if remaining == 0 then done() end
+            end)
+        end
+    end
 
     if is_chinese(name) then
+        add_search_query(name)
         add_results(name, class and { class } or { "ds", "dy", "dm" }, finish)
         return
     end
 
     if options.tmdb_api_key == "" or #Base64.decode(options.tmdb_api_key) < 32 then
         msg.info("未配置 tmdb_api_key，跳过非中文的外部影视搜索")
+        add_search_query(name)
         finish()
         return
     end
 
     if class then
         query_tmdb_async(name, class == "dy" and "movie" or "tv", function(tmdb_title)
-            if tmdb_title then add_results(tmdb_title, { class }, finish) else finish() end
+            add_search_query(tmdb_title)
+            add_search_query(name)
+            local queries = {}
+            if tmdb_title then table.insert(queries, tmdb_title) end
+            table.insert(queries, name)
+            add_results_for_queries(queries, { class }, finish)
         end)
         return
     end
@@ -629,15 +735,25 @@ function get_extra_search_items_async(name, class, callback)
     local function tmdb_done()
         pending = pending - 1
         if pending > 0 then return end
-        if movie_title then
-            add_results(movie_title, { "dy" }, function()
-                if tv_title then add_results(tv_title, { "ds", "dm" }, finish) else finish() end
-            end)
-        elseif tv_title then
-            add_results(tv_title, { "ds", "dm" }, finish)
-        else
-            finish()
+        add_search_query(movie_title)
+        add_search_query(tv_title)
+        add_search_query(name)
+        local movie_queries = {}
+        local tv_queries = {}
+        if movie_title then table.insert(movie_queries, movie_title) end
+        table.insert(movie_queries, name)
+        if tv_title then table.insert(tv_queries, tv_title) end
+        table.insert(tv_queries, name)
+
+        local function add_queries_to_search_list(queries)
+            for _, query in ipairs(queries) do add_search_query(query) end
         end
+        add_queries_to_search_list(movie_queries)
+        add_queries_to_search_list(tv_queries)
+
+        add_results_for_queries(movie_queries, { "dy" }, function()
+            add_results_for_queries(tv_queries, { "ds", "dm" }, finish)
+        end)
     end
     query_tmdb_async(name, "movie", function(value) movie_title = value; tmdb_done() end)
     query_tmdb_async(name, "tv", function(value) tv_title = value; tmdb_done() end)

@@ -346,8 +346,8 @@ end
 
 -- 执行一次外部源 + 弹弹 Play 搜索，但不打开菜单。
 local function search_anime_background_once(query, class, filter_note, callback)
-    get_extra_search_items_async(query, class, function(extra_items)
-        local encoded_query = url_encode(query)
+    get_extra_search_items_async(query, class, function(extra_items, search_queries)
+        search_queries = search_queries or { query }
         local all_server_metas = get_api_server_list(options.api_server, true)
         local server_metas = all_server_metas
         if filter_note and filter_note ~= "" then
@@ -365,57 +365,82 @@ local function search_anime_background_once(query, class, filter_note, callback)
         end
 
         local items = extra_items or {}
-        local seen = {}
-        local server_items = {}
-        local server_order = servers
+        local response_items = {}
 
         if #servers == 0 then
-            callback(items)
+            callback(items, search_queries)
             return
         end
 
-        local function build_args(server)
-            local url = server .. "/api/v2/search/anime?keyword=" .. encoded_query
+        -- 每个服务器同时尝试可用的翻译标题和原始标题。保留原始关键词，
+        -- 这样既兼容只收录中文名的库，也兼容支持英文别名的服务。
+        local request_targets = {}
+        for _, server in ipairs(servers) do
+            for _, search_query in ipairs(search_queries) do
+                table.insert(request_targets, {
+                    server = server,
+                    query = search_query,
+                    order = #request_targets + 1,
+                })
+            end
+        end
+
+        local function build_args(target)
+            local url = target.server .. "/api/v2/search/anime?keyword=" .. url_encode(target.query)
             return make_danmaku_request_args("GET", url)
         end
 
-        local function handle_response(server, err, out)
+        local function handle_response(target, err, out)
             if err then
-                msg.debug(("background search failed for %s: %s"):format(server, tostring(err)))
+                msg.debug(("background search failed for %s (%s): %s")
+                    :format(target.server, target.query, tostring(err)))
                 return
             end
 
             local data = utils.parse_json(out)
             if not data or not data.animes then return end
+            msg.debug(("[match] background response: server=%s query=%s animes=%d")
+                :format(tostring(target.server), tostring(target.query), #data.animes))
 
+            local list = {}
             for _, anime in ipairs(data.animes) do
                 local key = anime.bangumiId or (anime.animeTitle and anime.animeTitle:gsub("%s+", " ") or nil)
-                if key and not seen[key] then
-                    seen[key] = true
-                    server_items[server] = server_items[server] or {}
-                    table.insert(server_items[server], {
-                        title = anime.animeTitle,
-                        hint = anime.typeDescription,
-                        auto_type = anime.type,
-                        value = {
-                            "script-message-to", mp.get_script_name(), "search-episodes-event",
-                            anime.animeTitle, anime.bangumiId, server,
-                        },
-                    })
+                if key then
+                    table.insert(list, { key = tostring(key), anime = anime })
                 end
             end
+            response_items[target.order] = list
         end
 
-        parallel_requests(servers, build_args, handle_response, function()
-            for _, server in ipairs(server_order) do
-                local list = server_items[server]
+        parallel_requests(request_targets, build_args, handle_response, function()
+            -- 等全部响应收齐后再按固定顺序去重：服务器配置顺序优先，
+            -- 同一服务器内译名查询优先于原名查询，不再让响应先后决定归属。
+            local seen = {}
+            for _, target in ipairs(request_targets) do
+                local list = response_items[target.order]
                 if list then
-                    for _, item in ipairs(list) do
-                        table.insert(items, item)
+                    for _, entry in ipairs(list) do
+                        if not seen[entry.key] then
+                            seen[entry.key] = true
+                            local anime = entry.anime
+                            table.insert(items, {
+                                title = anime.animeTitle,
+                                hint = anime.typeDescription,
+                                auto_type = anime.type,
+                                value = {
+                                    "script-message-to", mp.get_script_name(), "search-episodes-event",
+                                    anime.animeTitle, anime.bangumiId, target.server,
+                                },
+                                query_order = target.order,
+                                seq = #items + 1,
+                            })
+                        end
                     end
                 end
             end
-            callback(items)
+            msg.debug(("[match] background merged: targets=%d items=%d")
+                :format(#request_targets, #items))
+            callback(items, search_queries)
         end, { concurrency = 5, per_request_timeout = 60 })
     end)
 end
@@ -434,11 +459,11 @@ function search_anime_background(query, callback, class, filter_note, accept_res
             return
         end
 
-        search_anime_background_once(candidate, class, filter_note, function(items)
+        search_anime_background_once(candidate, class, filter_note, function(items, search_queries)
             local has_results = items and #items > 0
-            local accepted = has_results and (not accept_results or accept_results(items, candidate))
+            local accepted = has_results and (not accept_results or accept_results(items, candidate, search_queries))
             if accepted then
-                callback(items, candidate)
+                callback(items, candidate, search_queries)
                 return
             end
             index = index + 1
