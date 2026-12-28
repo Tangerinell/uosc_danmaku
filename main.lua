@@ -724,12 +724,14 @@ function read_danmaku_source_record(path)
     end
 end
 
--- ISO 文件以及 dvd://、bd:// 等协议媒体没有可写的视频文件位置，
--- 因此使用 save_danmaku_path；普通本地视频按 save_danmaku_local_mode 决定位置。
+-- 本地 ISO 镜像（DVD/BD 原盘）与普通本地视频一样按 save_danmaku_local_mode
+-- 决定保存位置；dvd://、bd://、网络 URL 等协议媒体没有可写的视频文件位置，
+-- 只能使用 save_danmaku_path。
 local function is_iso_media(path)
     if type(path) ~= "string" or is_protocol(path) then return false end
-    local clean_path = path:gsub("[?#].*$", "")
-    return clean_path:lower():match("%.iso$") ~= nil
+    -- 本地文件名可以包含 "#"（例如 "DVD#5CM_SEC_SPECIAL.iso"），不能当作
+    -- URL 的 query/fragment 截断，否则会把 ISO 镜像误判成普通本地视频。
+    return path:lower():match("%.iso$") ~= nil
 end
 
 local function get_custom_danmaku_directory()
@@ -749,14 +751,16 @@ local function get_save_danmaku_output(path, filename)
     if not path or not filename then return nil end
 
     local is_url = is_protocol(path)
-    local is_iso = is_iso_media(path)
     local custom_dir = get_custom_danmaku_directory()
-    local needs_custom_dir = is_url or is_iso or local_danmaku_uses_custom_directory(custom_dir)
+    -- 普通本地视频和本地 ISO 镜像都按 save_danmaku_local_mode 决定位置：
+    -- same_dir 保存到媒体同目录；specified_dir 且配置了 save_danmaku_path 时
+    -- 保存到指定目录，指定目录为空则回退到媒体同目录。
+    -- 网络/光盘协议（dvd://、bd://、http:// 等）只能保存到 save_danmaku_path。
+    local needs_custom_dir = is_url or local_danmaku_uses_custom_directory(custom_dir)
 
-    if needs_custom_dir then
-        -- ISO/光盘/网络资源没有普通文件位置；普通本地视频在未指定目录时回退到同目录。
-        if not custom_dir and (is_url or is_iso) then return nil end
-        if not custom_dir then needs_custom_dir = false end
+    if needs_custom_dir and not custom_dir then
+        if is_url then return nil end
+        needs_custom_dir = false
     end
 
     if needs_custom_dir then
@@ -764,7 +768,11 @@ local function get_save_danmaku_output(path, filename)
         local output_name = sanitize_filename(filename)
         if not is_url then
             local dir = get_parent_directory(path)
-            local _, parent_name = dir and utils.split_path(dir:sub(1, -2))
+            local parent_name
+            if dir then
+                local _, name = utils.split_path(dir:sub(1, -2))
+                parent_name = name
+            end
             if parent_name and parent_name ~= "" then
                 output_name = sanitize_filename(parent_name .. "_" .. filename)
             end
@@ -787,8 +795,9 @@ local function ensure_danmaku_directory(directory)
     return false
 end
 
--- 查找保存过的本地 XML。普通本地视频优先查视频同目录；ISO、光盘和 URL
--- 直接按 get_save_danmaku_output 查询指定目录，避免再次发起网络请求。
+-- 查找保存过的本地 XML。保存路径统一由 get_save_danmaku_output 决定（本地媒体
+-- 含 ISO 镜像按 save_danmaku_local_mode；光盘协议和 URL 用 save_danmaku_path），
+-- 避免再次发起网络请求。
 -- 文件名必须与当前完整标题对应，不使用标题搜索的逐步缩短候选或归一化扫描。
 local function find_saved_danmaku(path, filename)
     if not options.autoload_local_danmaku or not path then return nil end
@@ -800,7 +809,7 @@ local function find_saved_danmaku(path, filename)
     if not search_filename or search_filename == "" then return nil end
 
     -- 保存和查找始终使用同一个路径决策；指定目录为空时由
-    -- get_save_danmaku_output 回退到普通本地视频同目录。
+    -- get_save_danmaku_output 在未指定目录时回退到本地媒体同目录。
     local saved_xml = get_save_danmaku_output(path, search_filename)
     if saved_xml and file_exists(saved_xml) then return saved_xml end
     return nil
@@ -1193,7 +1202,7 @@ mp.register_event("file-loaded", function()
     end
 
     -- 本地 XML 查找不受自动匹配总开关影响；开关只控制后续联网搜索。
-    -- 普通文件查同目录或指定目录，ISO、光盘和 URL 按保存目录查找。
+    -- 普通本地文件和本地 ISO 镜像查同目录或指定目录，光盘协议和 URL 按保存目录查找。
     if find_saved_danmaku(path, filename) then
         cancel_auto_match_retry()
         auto_retry_active = false

@@ -30,9 +30,9 @@ options = {
     autoload_local_danmaku = false,
     -- 播放结束时自动保存弹幕为xml文件
     save_danmaku = false,
-    -- ISO/光盘/网络媒体的弹幕保存目录；普通本地视频始终保存到视频同目录
+    -- 光盘协议和网络媒体的弹幕保存目录；本地媒体（含 ISO 镜像）在 specified_dir 模式下也使用该目录
     save_danmaku_path = "",
-    -- 普通本地视频的保存位置：same_dir / specified_dir；指定目录为空时回退到视频同目录
+    -- 本地媒体（普通本地视频和本地 ISO 镜像）的保存位置：same_dir / specified_dir；指定目录为空时回退到媒体同目录
     save_danmaku_local_mode = "same_dir",
     -- 向 HTTP 请求时使用的 User Agent
     user_agent = "mpv_danmaku/1.0",
