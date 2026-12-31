@@ -204,7 +204,7 @@ function show_auto_match_status(text, time)
             status = "弹幕加载中..."
         end
         show_message(status, time)
-        -- 网络较慢或走了哈希下载等回退时，单次状态提示的 30 秒会先到期；
+        -- 网络较慢或走了外部源/标题匹配等回退时，单次状态提示的 30 秒会先到期；
         -- 只要仍处于 matching 阶段就每 10 秒续期，直到成功/失败/关闭。
         if AUTO_MATCHING_STAGE == "matching" then
             if not auto_status_keepalive then
@@ -1018,7 +1018,7 @@ function load_danmaku_for_url(path, association_only)
         addon_danmaku(nil, false)
         return
     end
-    get_danmaku_with_hash(filename, path)
+    match_danmaku_without_hash(filename, path)
     addon_danmaku()
 end
 
@@ -1154,7 +1154,7 @@ function auto_load_danmaku(path, dir, filename, number, allow_new_match)
     if allow_new_match == nil then allow_new_match = true end
     local function match_new()
         if allow_new_match then
-            get_danmaku_with_hash(filename, path)
+            match_danmaku_without_hash(filename, path)
         end
     end
     if dir ~= nil then

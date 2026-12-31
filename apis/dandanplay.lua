@@ -1957,7 +1957,97 @@ function save_danmaku_to_list(comments)
     return danmaku_list
 end
 
+-- 自动匹配入口（文件哈希匹配已禁用）：
+-- 保留外部 360 源、光盘原盘标题/父目录名/文件名片名回退和 API 标题匹配；
+-- 所有标题匹配路径都失败后直接结束本轮，不再读取文件前 16MB、计算 MD5
+-- 或请求弹弹play 的 /api/v2/match 哈希匹配接口。
+-- 旧的 get_danmaku_with_hash / match_file 仍保留，便于需要时恢复哈希兜底。
+function match_danmaku_without_hash(file_name, file_path)
+    if AUTO_MATCHING then
+        AUTO_MATCHING_STAGE = "matching"
+        AUTO_MATCH_FAILURE_TEXT = nil
+        show_auto_match_status("自动搜索匹配弹幕中...", 30)
+    end
+    local title, season_num, episode_num = parse_title()
+
+    local function finish_without_hash()
+        mp.commandv("script-message", "auto_load_fallback")
+        match_debug("all title/external paths failed: auto_load_fallback (hash matching disabled)")
+        msg.info("没有找到合适的匹配结果")
+    end
+
+    if not title then
+        finish_without_hash()
+        return
+    end
+
+    local current_path = mp.get_property("path") or file_path
+    local disc_media = is_disc_media_path(current_path) or is_disc_media_path(file_path)
+
+    if disc_media then
+        -- 光盘/ISO：原盘标题 → 父目录名 → 文件名方括号片名 → API 标题匹配；
+        -- 全部失败后直接收尾，不再做哈希兜底。
+        local function fallback_after_external()
+            match_anime_by_title(finish_without_hash)
+        end
+        local function try_formatted_title()
+            local formatted_title = ""
+            if type(format_filename) == "function" then
+                formatted_title = format_filename(file_name) or ""
+            end
+            if formatted_title ~= "" and type(title_replace) == "function" then
+                formatted_title = title_replace(formatted_title)
+            end
+            if formatted_title == "" or formatted_title == title then
+                fallback_after_external()
+                return
+            end
+            match_debug("disc external fallback to filename title=%s", tostring(formatted_title))
+            try_extra_before_hash(formatted_title, season_num, episode_num, function(formatted_matched)
+                if formatted_matched then return end
+                fallback_after_external()
+            end)
+        end
+        local function try_folder_title()
+            local folder_title = ""
+            if type(get_parent_directory_title) == "function" then
+                folder_title = get_parent_directory_title(file_path) or ""
+            end
+            if folder_title ~= "" and type(title_replace) == "function" then
+                folder_title = title_replace(folder_title)
+            end
+            if folder_title == "" or folder_title == title then
+                try_formatted_title()
+                return
+            end
+            match_debug("disc external fallback to folder title=%s", tostring(folder_title))
+            try_extra_before_hash(folder_title, season_num, episode_num, function(folder_matched)
+                if folder_matched then return end
+                try_formatted_title()
+            end)
+        end
+        match_debug("disc external first title=%s", tostring(title))
+        try_extra_before_hash(title, season_num, episode_num, function(parsed_matched)
+            if parsed_matched then return end
+            try_folder_title()
+        end)
+    elseif auto_match_episode_unknown() and get_auto_match_ambiguous_action() ~= "first" then
+        -- 标题无法确定集数且目录无历史：外部 360 源 → API 标题匹配。
+        try_extra_before_hash(title, season_num, episode_num, function(extra_matched)
+            if extra_matched then return end
+            match_anime_by_title(finish_without_hash)
+        end)
+    else
+        -- 其余情况：统一后台搜索（外部源 + API）→ API 标题匹配。
+        match_anime(function()
+            match_anime_by_title(finish_without_hash)
+        end)
+    end
+end
+
 -- 通过文件前 16M 的 hash 值进行弹幕匹配
+-- 注意：自动匹配主流程已改用 match_danmaku_without_hash（禁用哈希）；
+-- 本函数与 match_file 仅保留用于需要时恢复。
 function get_danmaku_with_hash(file_name, file_path)
     if AUTO_MATCHING then
         AUTO_MATCHING_STAGE = "matching"
