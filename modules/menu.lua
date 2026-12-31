@@ -1911,6 +1911,7 @@ local total_menu_items_config = {
     { title = "弹幕样式", action = "open_danmaku_style_menu" },
     { title = "弹幕屏蔽", action = "open_blacklist_menu" },
     { title = "弹幕内容", action = "open_content_danmaku_menu" },
+    { title = "保存弹幕", action = "immediately_save_danmaku" },
 }
 
 function open_add_total_menu_uosc()

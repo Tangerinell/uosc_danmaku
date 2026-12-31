@@ -865,24 +865,9 @@ local function load_saved_danmaku(path, filename)
     return true
 end
 
-local function has_savable_danmaku()
-    if not DANMAKU or not DANMAKU.sources then
-        return false
-    end
-    for _, source in pairs(DANMAKU.sources) do
-        if not source.blocked and source.data and #source.data > 0 then
-            return true
-        end
-    end
-    return false
-end
-
--- 视频播放时保存弹幕
-function save_danmaku(not_forced)
-    if not_forced and not has_savable_danmaku() then
-        msg.verbose("弹幕内容为空，跳过自动保存")
-        return
-    end
+-- 手动保存当前弹幕为 XML 快照（已存在同名文件时覆盖）。
+-- 关闭视频时不再自动保存；没有手动保存时仅保留源关联，下次播放重新从源拉取。
+function save_danmaku()
     local path = mp.get_property("path")
     local filename = is_protocol(path) and mp.get_property("media-title") or mp.get_property('filename/no-ext')
     local danmaku_out = get_save_danmaku_output(path, filename)
@@ -901,13 +886,7 @@ function save_danmaku(not_forced)
         show_message("此弹幕文件不支持保存至本地")
         msg.warn("此弹幕文件不支持保存至本地")
     else
-        if not_forced and file_exists(danmaku_out) then
-            show_message("已存在同名弹幕文件：" .. danmaku_out)
-            msg.info("已存在同名弹幕文件：" .. danmaku_out)
-            return
-        else
-            convert_danmaku_to_xml(danmaku_out)
-        end
+        convert_danmaku_to_xml(danmaku_out)
     end
 end
 
@@ -1197,13 +1176,10 @@ function init(path, allow_network)
             auto_load_danmaku(path, dir, filename)
             addon_danmaku(dir, true)
         else
-            local danmaku_xml = get_save_danmaku_output(path, filename)
-            if file_exists(danmaku_xml) then
-                add_danmaku_source_local(danmaku_xml, true)
-            else
-                auto_load_danmaku(path, dir, filename)
-                addon_danmaku(dir, true)
-            end
+            -- 手动保存的本地 XML 只由 load_saved_danmaku（受 autoload_local_danmaku 控制）
+            -- 在函数开头处理；没有载入本地快照时，按历史关联重新从源拉取弹幕。
+            auto_load_danmaku(path, dir, filename)
+            addon_danmaku(dir, true)
         end
     end
 end

@@ -26,10 +26,8 @@ options = {
     -- 自动匹配到多集剧集、但标题没有明确集数且目录没有匹配历史时的处理方式：
     -- skip=不加载并提示，menu=打开剧集列表让用户选择，first=直接选择第一集
     auto_match_ambiguous_action = "skip",
-    -- 自动加载播放文件同目录下同名的 xml 格式的弹幕文件
+    -- 自动加载播放文件同目录下同名的 xml 格式的弹幕文件（手动保存的快照）
     autoload_local_danmaku = false,
-    -- 播放结束时自动保存弹幕为xml文件
-    save_danmaku = false,
     -- 光盘协议和网络媒体的弹幕保存目录；本地媒体（含 ISO 镜像）在 specified_dir 模式下也使用该目录
     save_danmaku_path = "",
     -- 本地媒体（普通本地视频和本地 ISO 镜像）的保存位置：same_dir / specified_dir；指定目录为空时回退到媒体同目录

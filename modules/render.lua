@@ -428,10 +428,6 @@ mp.add_hook("on_unload", 50, function()
         file1 = utils.join_path(DANMAKU_PATH, "temp-" .. PID .. ".mp4"),
     }
 
-    if options.save_danmaku then
-        save_danmaku(true)
-    end
-
     for _, file in pairs(files_to_remove) do
         if file_exists(file) then
             os.remove(file)
