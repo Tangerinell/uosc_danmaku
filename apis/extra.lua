@@ -76,6 +76,7 @@ local function load_extra_danmaku(url, episode, number, class, id, site, title, 
         title = title,
         number = tonumber(number),
         episodenum = tonumber(episode),
+        play_url = play_url,
     }
     write_history()
     add_danmaku_source(play_url, true)
@@ -791,6 +792,16 @@ mp.register_script_message("get-extra-event", function(cat, id, playlink, source
         DANMAKU.anime = title .. " (" .. year .. ")"
         DANMAKU.episode = "电影"
         DANMAKU.source = source_id
+        DANMAKU.extra = {
+            id = id,
+            site = source_id,
+            year = year,
+            class = cat,
+            title = title,
+            number = 1,
+            episodenum = 1,
+            play_url = playlink,
+        }
         write_history()
         add_danmaku_source(playlink, true)
         -- 电影条目直接走 add_danmaku_source，不经过 load_extra_danmaku；

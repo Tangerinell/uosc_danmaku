@@ -1806,15 +1806,8 @@ end
 
 -- 从用户添加过的弹幕源添加弹幕
 function addon_danmaku(dir, from_menu)
-    if dir then
-        local history_json = read_file(HISTORY_PATH)
-        local history = utils.parse_json(history_json) or {}
-        if history[dir] and history[dir].extra ~= nil then
-            return
-        end
-    end
     for url, source in pairs(DANMAKU.sources) do
-        if source.from ~= "api_server" then
+        if source.from ~= "api_server" and source.from ~= "extra_site" then
             add_danmaku_source(url, from_menu)
         end
     end

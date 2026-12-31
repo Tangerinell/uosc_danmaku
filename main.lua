@@ -1139,7 +1139,14 @@ local function set_auto_matching_switch(enabled)
 end
 
 -- 自动加载上次匹配的弹幕
-function auto_load_danmaku(path, dir, filename, number)
+-- allow_new_match 为 false 时只复用已有历史关联，缺少可用记录也不重新匹配。
+function auto_load_danmaku(path, dir, filename, number, allow_new_match)
+    if allow_new_match == nil then allow_new_match = true end
+    local function match_new()
+        if allow_new_match then
+            get_danmaku_with_hash(filename, path)
+        end
+    end
     if dir ~= nil then
         local history_json = read_file(HISTORY_PATH)
         if history_json ~= nil then
@@ -1178,25 +1185,51 @@ function auto_load_danmaku(path, dir, filename, number)
                     local x = playing_number - history_number --获取集数差值
                     DANMAKU.episode = episode_number and string.format("第%s话", episode_number + x) or history_dir.episodeTitle
                     DANMAKU.api_server = history_api_server or nil
-                    show_message("自动加载上次匹配的弹幕", 3)
-                    msg.verbose("自动加载上次匹配的弹幕")
                     if history_id then
+                        show_message("自动加载上次匹配的弹幕", 3)
+                        msg.verbose("自动加载上次匹配的弹幕")
                         local tmp_id = tostring(x + history_id)
                         set_episode_id(tmp_id)
                     elseif history_extra then
-                        local episodenum = history_extra.episodenum + x
-                        get_details(history_extra.class, history_extra.id, history_extra.site,
-                            history_extra.title, history_extra.year, history_extra.number, episodenum,
-                            AUTO_MATCHING)
+                        show_message("自动加载上次匹配的弹幕", 3)
+                        msg.verbose("自动加载上次匹配的弹幕")
+                        if history_extra.class == "电影" and history_extra.play_url then
+                            -- 电影没有剧集列表，不能走 get_details；直接按保存的播放地址加载。
+                            DANMAKU.extra = history_extra
+                            if DANMAKU.sources[history_extra.play_url] == nil then
+                                add_danmaku_source(history_extra.play_url, true)
+                                local source = DANMAKU.sources[history_extra.play_url]
+                                if source then
+                                    source.from = "extra_site"
+                                    source.auto_matched = true
+                                    source.manual_added = nil
+                                    add_source_to_history(history_extra.play_url, source)
+                                end
+                            end
+                        else
+                            local episodenum = history_extra.episodenum + x
+                            get_details(history_extra.class, history_extra.id, history_extra.site,
+                                history_extra.title, history_extra.year, history_extra.number, episodenum,
+                                AUTO_MATCHING)
+                        end
+                    else
+                        -- 历史记录缺少可用的 episodeId / extra（例如旧版电影条目），
+                        -- 不能只提示却什么都不加载，直接转入重新自动匹配。
+                        if allow_new_match then
+                            msg.info("历史匹配记录缺少 episodeId/extra，重新自动匹配")
+                        else
+                            msg.verbose("历史匹配记录缺少 episodeId/extra，自动匹配已关闭，不重新匹配")
+                        end
+                        match_new()
                     end
                 else
-                    get_danmaku_with_hash(filename, path)
+                    match_new()
                 end
             else
-                get_danmaku_with_hash(filename, path)
+                match_new()
             end
         else
-            get_danmaku_with_hash(filename, path)
+            match_new()
         end
     end
 end
