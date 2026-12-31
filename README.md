@@ -42,7 +42,7 @@
 
 3. 通过点击加入uosc control bar中的弹幕开关控件可以控制弹幕的开关
 
-4. 通过点击加入uosc control bar中的[从源获取弹幕](#从弹幕源向当前弹幕添加新弹幕内容可选)按钮可以通过受支持的网络源或本地文件添加弹幕
+4. 通过点击加入uosc control bar中的[弹幕源设置](#弹幕源设置可选)按钮可以查看、添加、删除或屏蔽当前弹幕源（支持网络 URL 和本地文件）
 
 5. 通过点击加入uosc control bar中的[弹幕样式](#实时修改弹幕样式可选)按钮可以打开uosc弹幕样式菜单供用户在视频播放时实时修改弹幕样式（注意⚠️：未安装uosc框架时该功能不可用）
 
@@ -60,9 +60,9 @@
 
 11. 自定义默认播放弹幕样式（具体设置方法详见[自定义弹幕样式](#自定义弹幕样式相关配置)）
 
-12. 在使用如[Play-With-MPV](https://github.com/LuckyPuppy514/Play-With-MPV)或[ff2mpv](https://github.com/woodruffw/ff2mpv)等网络播放手段时，自动加载弹幕（注意⚠️：目前支持自动加载bilibili和巴哈姆特这两个网站的弹幕，具体说明查看[autoload_for_url配置项说明](#autoload_for_url)）
+12. 在使用如[Play-With-MPV](https://github.com/LuckyPuppy514/Play-With-MPV)或[ff2mpv](https://github.com/woodruffw/ff2mpv)等网络播放手段时，自动加载弹幕（注意⚠️：目前内置哔哩哔哩、巴哈姆特、爱奇艺、芒果TV、腾讯视频、优酷的弹幕抓取模块，按 URL 直接抓取视频自身弹幕；其中能否播放取决于 mpv/yt-dlp 对该站点的支持，具体说明查看[autoload_for_url配置项说明](#autoload_for_url)）
 
-13. 保存当前弹幕到本地（详细功能说明见[save_danmaku配置项说明](#save_danmaku)）
+13. 手动保存当前弹幕到本地（详细功能说明见[手动保存与本地弹幕加载](#手动保存与本地弹幕加载)）
 
 14. 可以合并一定时间段内同时出现的大量重复弹幕（具体设置方法详见[merge_tolerance配置项说明](#merge_tolerance)）
 
@@ -92,7 +92,7 @@
   - [uosc控件配置](#uosc控件配置)
   - [绑定快捷键（可选）](#绑定快捷键可选)
 - [拓展功能（可选）](#拓展功能可选)
-  - [从弹幕源向当前弹幕添加新弹幕内容（从网络url或本地添加弹幕）](#从弹幕源向当前弹幕添加新弹幕内容可选)
+  - [弹幕源设置（从网络url或本地添加、管理弹幕源）](#弹幕源设置可选)
   - [弹幕源延迟设置](#弹幕源延迟设置可选)
   - [实时修改弹幕样式](#实时修改弹幕样式可选)
   - [弹幕设置总菜单](#弹幕设置总菜单可选)
@@ -197,7 +197,7 @@ controls=menu,gap,subtitles,<has_many_audio>audio,<has_many_video>video,<has_man
 
 在 `controls`控件配置项中添加 `button:danmaku`的弹幕搜索按钮、`button:danmaku_auto`的自动匹配开关，以及弹幕显示开关。弹幕显示开关推荐直接使用 `button:danmaku_display`（图标固定、悬停提示随开关状态变化）；仍可使用 `cycle:toggle_on:show_danmaku@uosc_danmaku:on=toggle_on/off=toggle_off?弹幕开关`，两种写法均可。放置的位置就是实际会在在进度条上方的控件条中显示的位置，可以放在自己喜欢的位置。添加完控件的配置大概如下：
 
-自动匹配开关和弹幕显示开关相互独立。自动匹配开关只控制联网的标题/源搜索，不影响同目录或 `save_danmaku_path` 中已保存 XML 的自动加载，也不影响手动搜索。通过 uosc 控件或快捷键切换自动匹配后，状态会写入 `history_path` 指定的历史文件，在切换视频及重启 mpv 后继续沿用；`auto_matching` 仅作为没有历史状态时的初始默认值。
+自动匹配开关和弹幕显示开关相互独立。自动匹配开关只控制联网的标题/源搜索；关闭后不会发起新的自动匹配，但不影响同目录或 `save_danmaku_path` 中已保存 XML 的自动加载，也不影响 `history_path` 中已有弹幕关联（目录匹配记忆与单视频源）的加载、手动搜索，以及直接播放受支持平台 URL 时对视频自身弹幕的抓取（受 `autoload_for_url` 控制，不需要按标题搜索）。通过 uosc 控件或快捷键切换自动匹配后，状态会写入 `history_path` 指定的历史文件，在切换视频及重启 mpv 后继续沿用；`auto_matching` 仅作为没有历史状态时的初始默认值。
 
 ```
 controls=menu,gap,subtitles,<has_many_audio>audio,<has_many_video>video,<has_many_edition>editions,<stream>stream-quality,button:danmaku,button:danmaku_auto,button:danmaku_display,gap,space,speed,space,shuffle,loop-playlist,loop-file,gap,prev,items,next,gap,fullscreen
@@ -265,11 +265,11 @@ auto_matching_keyboard_key=Ctrl+Shift+i
 **带控件的功能**
 
 <details>
-<summary>从弹幕源向当前弹幕添加新弹幕内容（从网络url或本地添加弹幕）</summary>
+<summary>弹幕源设置（从网络url或本地添加、管理弹幕源）</summary>
 
-> #### 从弹幕源向当前弹幕添加新弹幕内容（可选）
+> #### 弹幕源设置（可选）
 
-从弹幕源添加弹幕。在已经在播放弹幕的情况下会将添加的弹幕追加到现有弹幕中。
+在“弹幕源设置”中可以从网络 URL 或本地文件路径添加弹幕源（输入框提示为“输入 URL 或路径添加弹幕”）、查看当前弹幕源列表，并进行屏蔽、解除屏蔽、删除等管理操作。在已经在播放弹幕的情况下会将添加的弹幕追加到现有弹幕中。
 
 可添加的弹幕源如哔哩哔哩上任意视频通过video路径加BV号，或者巴哈姆特上的视频地址等。比如说以下地址均可作为有效弹幕源被添加：
 
@@ -278,15 +278,15 @@ https://www.bilibili.com/video/BV1kx411o7Yo
 https://ani.gamer.com.tw/animeVideo.php?sn=36843
 ```
 
-此功能通过调用弹弹Play的extcomment接口实现获取第三方弹幕站（如A/B/C站）上指定网址对应的弹幕。想要启用此功能，需要参照[uosc控件配置](#uosc控件配置)，根据uosc版本添加 `button:danmaku_source`或 `command:add_box:script-message open_add_source_menu?从源添加弹幕`到 `uosc.conf`的controls配置项中。
+此功能通过调用弹弹Play的extcomment接口实现获取第三方弹幕站（如A/B/C站）上指定网址对应的弹幕。想要启用此功能，需要参照[uosc控件配置](#uosc控件配置)，根据uosc版本添加 `button:danmaku_source`或 `command:add_box:script-message open_add_source_menu?弹幕源设置`到 `uosc.conf`的controls配置项中。
 
-想要通过快捷键使用此功能，请添加类似下面的配置到 `input.conf`中。从源添加弹幕功能对应的脚本消息为 `open_add_source_menu`。
+想要通过快捷键使用此功能，请添加类似下面的配置到 `input.conf`中。弹幕源设置功能对应的脚本消息为 `open_add_source_menu`。
 
 ```
 key script-message open_add_source_menu
 ```
 
-现已添加了对加载本地弹幕文件的支持，输入本地弹幕文件的绝对路径即可使用本插件加载弹幕。加载出来的弹幕样式同在本插件中设置的弹幕样式。支持的文件格式有ass文件和xml文件。
+现已添加了对加载本地弹幕文件的支持，输入本地弹幕文件的绝对路径即可使用本插件加载弹幕（路径首尾带引号也可以识别）。加载出来的弹幕样式同在本插件中设置的弹幕样式。支持 `.xml`（弹弹play）和 `.json`（bilibili）格式。
 
 ```
 #Linux下示例
@@ -295,7 +295,7 @@ key script-message open_add_source_menu
 C:\Users\Tony\Downloads\example.xml
 ```
 
-现已更新增强了此菜单。现在在该菜单内可以可视化地控制所有弹幕源，删除或者屏蔽任何不想要的弹幕源。对于自己手动添加的弹幕源，可以进行移除。对于来自弹弹play的弹幕源，无法进行移除，但是可以进行屏蔽，将不会再从屏蔽过的弹幕源获取弹幕。当然，也可以解除对来自弹弹play的弹幕源的屏蔽。另外需要注意在菜单内对于弹幕源的可视化操作都需要下次打开视频，或者重新用弹幕搜索功能加载一次弹幕才会生效。
+现已更新增强了此菜单。现在在该菜单内可以可视化地控制所有弹幕源，删除或者屏蔽任何不想要的弹幕源。对于自己手动添加的弹幕源，可以进行移除。所有来源（包括来自弹弹play的弹幕服务器来源）现在都提供“屏蔽 / 解除屏蔽”和“删除”：屏蔽只是暂时不显示、保留源且可解除；删除会移除当前条目并取消关联，对于自动匹配得到的来源（包括弹弹play API 来源，以及 bilibili、优酷等外部站点匹配来源），删除会清除当前视频所在目录的自动匹配记录（同目录其他集的自动记忆也会一并失效），之后不会再不经过匹配直接复用该来源；重新自动匹配时仍可以再次匹配到同一剧集。手动添加的在线源和本地文件源只影响当前视频。本地弹幕文件（`.xml` / `.json`）源还会额外提供“删除条目并删除原文件”：在移除条目的同时删除对应的本地弹幕文件，删除后不可恢复，请谨慎使用；“删除”只移除条目和历史记录，不会删除文件。菜单条目会标出来源（自动匹配、用户添加或本地文件），由自动流程获取的来源（弹弹play API、bilibili/优酷等外部站点匹配、网络视频直接抓取、备用服务器回退）显示为“自动匹配”，通过弹幕搜索手动选择的外部站点/API 来源以及手动输入的在线源显示为“用户添加”；uosc 菜单中鼠标悬停条目时，下方提示会显示来源与弹幕条数，不再显示“未屏蔽/已屏蔽”状态：uosc 菜单的操作按钮直接标明“屏蔽 / 解除屏蔽 / 删除”，文本菜单的编号行直接标明要执行的动作。菜单操作后脚本会立即刷新当前弹幕源列表并重新加载当前弹幕。
 
 </details>
 
@@ -336,9 +336,9 @@ key script-message open_danmaku_style_menu
 
 > #### 弹幕设置总菜单（可选）
 
-打开多级功能复合菜单，包含了插件目前所有的图形化功能（弹幕搜索、从源添加弹幕、弹幕源延迟设置、弹幕样式、弹幕屏蔽、弹幕内容）。想要启用此功能，需要参照[uosc控件配置](#uosc控件配置)，根据uosc版本添加 `button:danmaku_menu`或 `command:grid_view:script-message open_add_total_menu?弹幕设置`到 `uosc.conf`的controls配置项中。
+打开多级功能复合菜单，包含了插件目前所有的图形化功能（弹幕搜索、弹幕源设置、弹幕源延迟设置、弹幕样式、弹幕屏蔽、弹幕内容、保存弹幕）。其中“保存弹幕”会手动保存当前弹幕为 XML 快照（已存在同名文件时覆盖），与 `immediately_save_danmaku` 脚本消息等价。想要启用此功能，需要参照[uosc控件配置](#uosc控件配置)，根据uosc版本添加 `button:danmaku_menu`或 `command:grid_view:script-message open_add_total_menu?弹幕设置`到 `uosc.conf`的controls配置项中。
 
-想要通过快捷键使用此功能，请添加类似下面的配置到 `input.conf`中。从源添加弹幕功能对应的脚本消息为 `open_add_total_menu`。
+想要通过快捷键使用此功能，请添加类似下面的配置到 `input.conf`中。弹幕设置总菜单功能对应的脚本消息为 `open_add_total_menu`。
 
 ```
 key script-message open_add_total_menu
@@ -373,9 +373,9 @@ key script-message danmaku-delay <seconds> ${=time-pos}
 
 > #### 保存当前视频弹幕（可选）
 
-在视频播放时手动保存弹幕，保存格式为 `xml`（注：此功能将保存为视频同名弹幕，若目标文件夹下存在同名文件将不会执行该功能）。默认保存至视频所在文件夹，也可以通过 `save_danmaku_path` 和 `save_danmaku_local_mode` 保存到指定文件夹。
+在视频播放时手动保存弹幕，保存格式为 `xml`（注：此功能将保存为视频同名弹幕，若目标文件夹下已存在同名文件将会覆盖）。默认保存至视频所在文件夹，也可以通过 `save_danmaku_path` 和 `save_danmaku_local_mode` 保存到指定文件夹。关闭视频时不会自动保存：没有手动保存过时，插件只保留视频与弹幕源的关联，下次播放会重新从关联源拉取弹幕；手动保存后，若开启 `autoload_local_danmaku`，下次播放会优先加载这份本地弹幕快照。
 
-想要通过快捷键使用此功能，请添加类似下面的配置到 `input.conf`中。从源添加弹幕功能对应的脚本消息为 `immediately_save_danmaku`。
+想要通过快捷键使用此功能，请添加类似下面的配置到 `input.conf`中。保存当前视频弹幕功能对应的脚本消息为 `immediately_save_danmaku`。
 
 ```
 key script-message immediately_save_danmaku
@@ -388,9 +388,9 @@ key script-message immediately_save_danmaku
 
 > #### 清空当前视频关联的弹幕源（可选）
 
-可以清空当前视频中，用户通过[从源获取弹幕](#从弹幕源向当前弹幕添加新弹幕内容可选)菜单手动添加的所有弹幕源（注意该功能不会删除来源于弹幕服务器的弹幕，此类弹幕只能屏蔽或者手动重新匹配新弹幕库）。清空过弹幕源之后，下次播放该视频，就不会再加载之前手动添加过的弹幕源，可以重新添加弹幕源。
+可以清空当前视频中，用户通过[弹幕源设置](#弹幕源设置可选)菜单手动添加的所有弹幕源（注意该功能不会移除弹幕服务器来源或自动匹配站点来源；如需取消这些来源，可在“弹幕源设置”菜单中屏蔽或删除）。清空过弹幕源之后，下次播放该视频，就不会再加载之前手动添加过的弹幕源，可以重新添加弹幕源。
 
-想要通过快捷键使用此功能，请添加类似下面的配置到 `input.conf`中。从源添加弹幕功能对应的脚本消息为 `clear-source`。
+想要通过快捷键使用此功能，请添加类似下面的配置到 `input.conf`中。清空当前视频关联弹幕源功能对应的脚本消息为 `clear-source`。
 
 ```
 key script-message clear-source
@@ -473,7 +473,7 @@ auto_matching
 
 #### 功能说明
 
-该选项控制是否进行联网自动搜索，不影响同目录或 `save_danmaku_path` 中已保存 XML 的自动加载、手动搜索，也不控制弹幕显示。通过 uosc 控件、快捷键或 `toggle-auto-matching` 切换后的状态会写入 `history_path` 指定的历史文件，因此切换视频和重启 mpv 后会保持上次状态；配置项只作为没有历史状态时的初始默认值。
+该选项控制是否进行联网自动搜索；关闭后只停止按标题/哈希发起的新的自动匹配，不影响同目录或 `save_danmaku_path` 中已保存 XML 的自动加载、`history_path` 中已有弹幕关联的加载、手动搜索，也不控制弹幕显示。直接播放哔哩哔哩等受支持平台的 URL 时，视频自身弹幕按 URL 直接抓取，不受此开关影响（由 `autoload_for_url` 控制）。通过 uosc 控件、快捷键或 `toggle-auto-matching` 切换后的状态会写入 `history_path` 指定的历史文件，因此切换视频和重启 mpv 后会保持上次状态；配置项只作为没有历史状态时的初始默认值。
 
 自动匹配过程中，即使弹幕显示处于关闭状态，也会提示“自动搜索匹配弹幕中...”“弹幕加载中”“弹幕已准备好”“无法确定集数，请手动选择剧集”或“自动匹配未找到弹幕，可手动搜索”。匹配成功不会自动打开弹幕显示。
 搜索提示会一直保留到匹配真正结束，不会在中途自行消失；匹配失败或无法确定集数时提示显示 3 秒。自动匹配已经失败后，再点弹幕显示开关只会重新显示失败提示，不会重新发起一轮相同的搜索；需要重试时请把自动匹配开关关掉再打开，或重新播放当前文件。在自动匹配进行中关闭再打开自动匹配，会取消旧请求并立即对当前视频重新发起匹配；ISO/光盘镜像同样会重新进入自动匹配入口。
@@ -545,7 +545,7 @@ autoload_for_url
 
 目前的具体支持情况和实现效果见上方说明
 
-另外，开启此选项后还会在网络播放bilibili以及巴哈姆特的视频时自动加载对应视频的弹幕，可配合[Play-With-MPV](https://github.com/LuckyPuppy514/Play-With-MPV)或[ff2mpv](https://github.com/woodruffw/ff2mpv)等网络播放手段使用。（播放巴哈姆特的视频时弹幕自动加载如果失败，请检查[proxy](#proxy)选项配置是否正确）
+另外，开启此选项后，在网络播放受支持平台的视频时会按 URL 直接抓取并自动加载该视频自身的弹幕，不依赖自动匹配开关，可配合[Play-With-MPV](https://github.com/LuckyPuppy514/Play-With-MPV)或[ff2mpv](https://github.com/woodruffw/ff2mpv)等网络播放手段使用。目前内置抓取模块的站点：哔哩哔哩（BV/av、番剧 ep、课程 ep）、巴哈姆特、爱奇艺、芒果TV、腾讯视频、优酷；其他网站或这些站点接口变动时可能无法抓取。（播放巴哈姆特的视频时弹幕自动加载如果失败，请检查[proxy](#proxy)选项配置是否正确）
 
 #### 使用方法
 
@@ -607,7 +607,7 @@ autoload_local_danmaku
 
 #### 功能说明
 
-自动加载播放文件同目录下，或 `save_danmaku_path` 指定目录下与当前完整文件名对应的 xml 格式弹幕文件。文件名按保存时生成的完整名称精确查找，不使用标题候选或逐步缩短匹配。
+自动加载播放文件同目录下，或 `save_danmaku_path` 指定目录下与当前完整文件名对应的 xml 格式弹幕文件（手动保存产生的本地快照）。文件名按保存时生成的完整名称精确查找，不使用标题候选或逐步缩短匹配。找不到该 XML 时，仍按 `history_path` 中的源关联重新从源拉取弹幕；关闭此选项后即使存在同名 XML 也会忽略它并从源拉取。
 
 #### 使用方法
 
@@ -623,51 +623,44 @@ autoload_local_danmaku=yes
 
 <details>
 <summary>
-save_danmaku
+手动保存与本地弹幕加载
 
-> 开关自动保存弹幕文件（xml格式）至视频同目录
+> 关闭视频时不再自动保存弹幕；手动保存为 XML 快照，未手动保存时按关联源重新拉取
 
 </summary>
 
-### save_danmaku
+### 手动保存与本地弹幕加载
 
 #### 功能说明
 
-当文件关闭时自动保存弹幕文件（xml格式），保存的弹幕文件名与对应的视频文件名相同。默认保存至视频同目录，配合[autoload_local_danmaku选项](#autoload_local_danmaku)可以实现弹幕自动保存到本地并且下次播放时自动加载本地保存的弹幕。此功能默认禁用。
+弹幕默认**不会**在关闭视频时自动保存。播放过程中可以通过 `immediately_save_danmaku` 脚本消息手动保存当前弹幕为 XML 快照，保存的弹幕文件名与对应的视频文件名相同；目标位置已存在同名文件时会覆盖。默认保存至视频同目录，也可以通过 `save_danmaku_path` 和 `save_danmaku_local_mode` 保存到指定文件夹。
+
+- **没有手动保存的本地 XML 时**：插件只在 `history_path` 中保留视频与弹幕源的关联，下次播放会重新从关联源（弹幕服务器、用户添加的在线源或本地弹幕文件源）拉取弹幕，源上的新弹幕可以正常获取。
+- **手动保存过 XML 后**：若开启 [autoload_local_danmaku](#autoload_local_danmaku)，下次播放会优先加载这份本地 XML 快照，不再从源拉取；删除该 XML 或关闭 `autoload_local_danmaku` 即可恢复从源拉取。
 
 > **⚠️NOTE！**
-> 
-> 当开启[autoload_local_danmaku选项](#autoload_local_danmaku)时，会按照保存路径配置使用当前完整文件名生成的 XML 路径进行精确查找，优先级高于一切其他自动加载弹幕功能。普通本地视频和本地 ISO 镜像（DVD/BD 原盘）由 `save_danmaku_local_mode` 决定查找同目录或指定目录；`dvd://`、`bd://` 等光盘协议和 URL 直接查询 `save_danmaku_path`。如果不希望每次播放都加载之前保存的本地弹幕，则请关闭[autoload_local_danmaku选项](#autoload_local_danmaku)；或者在保存完弹幕之后转移弹幕文件至其他路径并关闭 `save_danmaku`选项。
-> 
-> `save_danmaku`选项的打开和关闭可以运行时实时更新。在 `input.conf`中添加如下内容，可通过快捷键实时控制 `save_danmaku`选项的打开和关闭
-> 
-> ```
-> key cycle-values script-opts uosc_danmaku-save_danmaku=yes uosc_danmaku-save_danmaku=no
-> ```
+>
+> 旧版本在关闭视频时自动保存的同名 XML 无法与手动保存区分，升级后如果希望重新从源拉取，请删除对应的 XML 文件。
 
-#### 使用方法
+#### 保存位置
 
-想要启用此选项，请在mpv配置文件夹下的 `script-opts`中创建 `uosc_danmaku.conf`文件并指定如下内容：
+`save_danmaku_path` 和 `save_danmaku_local_mode` 决定手动保存的位置（与是否开启 `autoload_local_danmaku` 无关）：
 
-```
-save_danmaku=yes
-```
+- 普通本地视频和本地 ISO 镜像（DVD/BD 原盘）默认保存到媒体同目录；如需保存到指定文件夹，配置 `save_danmaku_path` 并设置 `save_danmaku_local_mode=specified_dir`。指定目录为空时回退到媒体同目录。
+- `dvd://`、`bd://` 等光盘协议和网络媒体没有可写的本地文件位置，配置 `save_danmaku_path` 即可保存到该目录。
+- 目标目录（包括不存在的多级目录）会在首次手动保存时自动创建。
+- 普通本地视频和 ISO 镜像保存到指定文件夹时，文件名会包含所在父目录名，用于减少不同目录下同名文件的弹幕文件冲突。网络媒体保存到指定文件夹时使用媒体标题作为文件名。
 
-普通本地视频和本地 ISO 镜像（DVD/BD 原盘）默认保存到媒体同目录；如需保存到指定文件夹，配置 `save_danmaku_path` 并设置 `save_danmaku_local_mode=specified_dir`。`dvd://`、`bd://` 等光盘协议和网络媒体没有可写的本地文件位置，配置 `save_danmaku_path` 即可保存到该目录。目标目录（包括不存在的多级目录）会在首次保存时自动创建。
-
-普通本地视频和 ISO 镜像保存到指定文件夹时，文件名会包含所在父目录名，用于减少不同目录下同名文件的弹幕文件冲突。网络媒体保存到指定文件夹时使用媒体标题作为文件名。
-
-`save_danmaku_local_mode` 用于选择本地媒体（普通本地视频和本地 ISO 镜像）的保存位置：
+`save_danmaku_local_mode` 取值：
 
 - `same_dir`：保存到媒体同目录（默认值）
 - `specified_dir`：保存到 `save_danmaku_path`；如果没有填写指定目录，则回退到媒体同目录
 
 `dvd://`、`bd://` 等光盘协议和网络媒体不受 `save_danmaku_local_mode` 影响，统一使用 `save_danmaku_path`。
 
-例如，将本地媒体以及光盘协议和网络媒体的弹幕都保存到 `~~/danmaku`：
+例如，将本地媒体以及光盘协议和网络媒体的弹幕都保存（手动保存时）到 `~~/danmaku`：
 
 ```
-save_danmaku=yes
 save_danmaku_path=~~/danmaku
 save_danmaku_local_mode=specified_dir
 ```
@@ -1468,7 +1461,7 @@ blacklist_path=~~/cache/danmaku-blacklist.xml
 
 ### 来自弹弹play的弹幕源问题如何从根源进行调整解决
 
-本插件动画弹幕均来自[弹弹play api](https://github.com/kaedei/dandanplay-libraryindex/blob/master/api/OpenPlatform.md)，所以你可能会遇到 `部分动画没有弹幕`和 `弹幕时间轴对不上`这类问题，虽然你可以使用本插件的 [从源获取弹幕](#从弹幕源向当前弹幕添加新弹幕内容可选) 和 [弹幕源延迟设置](#弹幕源延迟设置可选) 这两个功能解决，但你如果想为弹幕源做贡献从根源解决帮所有用户解决这类问题，可以参考下列教程:
+本插件动画弹幕均来自[弹弹play api](https://github.com/kaedei/dandanplay-libraryindex/blob/master/api/OpenPlatform.md)，所以你可能会遇到 `部分动画没有弹幕`和 `弹幕时间轴对不上`这类问题，虽然你可以使用本插件的 [弹幕源设置](#弹幕源设置可选) 和 [弹幕源延迟设置](#弹幕源延迟设置可选) 这两个功能解决，但你如果想为弹幕源做贡献从根源解决帮所有用户解决这类问题，可以参考下列教程:
 
 1.下载[弹弹play pc端](https://www.dandanplay.com)
 
