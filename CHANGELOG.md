@@ -3,6 +3,13 @@
 本仓库是 [Tony15246/uosc_danmaku](https://github.com/Tony15246/uosc_danmaku) 的 fork。
 版本号沿用 `main.lua` 中的 `VERSION`，格式为 `上游版本.修订号`。
 
+## [2.2.0.13] - 2027-01-01
+
+- 禁用基于文件哈希的弹幕匹配：自动匹配不再读取前 16MB、计算 MD5 或请求弹弹play 的 `/api/v2/match`，全部标题匹配路径失败后直接结束，不再回退哈希；旧的 `get_danmaku_with_hash` / `match_file` 与 MD5/hash 模块保留但不在主流程调用
+- 保留本 fork 的自动匹配增强：外部 360 源优先 → API 标题匹配；光盘/ISO 保持“原盘标题 → 父目录名 → 文件名方括号片名 → API 标题匹配”的回退链
+- 合并上游 `main` 的 PR #449（`a87b771` / `bba2194`），上游提交成为本分支祖先；冲突处保留本 fork 的 `match_danmaku_without_hash` 实现，未采用上游较简化的 `match_anime()` 调用调整
+- README 更新哈希匹配策略说明；`excluded_path` 标记为已弃用（不再生效），自动匹配开关说明同步为按标题/外部源匹配
+
 ## [2.2.0.12] - 2027-01-01
 
 - 手动保存与本地加载：关闭视频时不再自动保存弹幕，`save_danmaku` 配置项移除；`immediately_save_danmaku` 改为手动保存 XML 快照（同名覆盖），总菜单新增“保存弹幕”入口。未手动保存时只保留 `history_path` 中的源关联，下次从源重新拉取；有手动保存的 XML 且开启 `autoload_local_danmaku` 时优先加载快照
