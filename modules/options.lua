@@ -15,7 +15,8 @@ options = {
     tmdb_api_key = "NmJmYjIxOTZkNzIyN2UyMTIzMGM3Y2YzZjQ4MDNkZGM=",
     -- 自动加载弹幕开关
     auto_load = false,
-    -- 自动匹配总开关；关闭后不进行联网自动搜索，但不影响本地 XML 自动加载或手动搜索。
+    -- 自动匹配总开关；关闭后不发起按标题/哈希的新匹配，但已有历史关联、本地 XML 仍会加载，手动搜索仍可用。
+    -- 直接播放受支持平台（B站/巴哈姆特/爱奇艺/芒果/腾讯/优酷）的 URL 时，视频自身弹幕按 URL 直接抓取，不受此开关影响。
     -- 用户通过快捷键或 uosc 控件切换后的状态会持久化到 history_path，
     -- 因而跨文件和重启保持；此值只作为首次运行时的默认值。
     auto_matching = true,

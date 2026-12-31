@@ -969,29 +969,34 @@ function load_danmaku(from_menu, no_osd, manual_refresh)
     end
 end
 
-function load_danmaku_for_url(path)
-    local function report_auto_failure(success)
-        if not success and AUTO_MATCHING then
-            mp.commandv("script-message", "auto_load_fallback")
-        end
-    end
+-- 视频平台地址本身带有弹幕身份（B站 BV/av/番剧 ep/课程 ep、巴哈姆特 sn、
+-- 爱奇艺、芒果TV、腾讯视频、优酷的视频页面）时，可以直接按 URL 抓取该视频
+-- 自己的弹幕。这一步不需要按标题搜索，因此不属于自动匹配开关控制的“新匹配”。
+local function is_direct_danmaku_url(path)
+    if type(path) ~= "string" then return false end
+    return path:find('bilibili.com', 1, true) ~= nil
+        or path:find('bilivideo.c[nom]+') ~= nil
+        or path:find('bahamut.akamaized.net', 1, true) ~= nil
+        or path:find('mgtv.com', 1, true) ~= nil
+        or path:find('iqiyi.com', 1, true) ~= nil
+        or path:find('v.qq.com', 1, true) ~= nil
+        or path:find('v.youku.com', 1, true) ~= nil
+end
 
-    if path:find('bilibili.com') or path:find('bilivideo.c[nom]+') then
+function load_danmaku_for_url(path, association_only)
+    -- 直接平台地址：抓取当前视频自身的弹幕，不走标题/哈希匹配。
+    -- 自动匹配关闭（association_only=true）时仍会执行；但用户在配置里关闭
+    -- autoload_for_url 时，不在 URL 播放场景自动抓取。抓取完成后仍继续
+    -- 加载该 URL 已保存的关联来源（手动源等）。
+    if is_direct_danmaku_url(path) and (not association_only or options.autoload_for_url) then
         if AUTO_MATCHING then
             AUTO_MATCHING_STAGE = "loading"
             show_auto_match_status("弹幕加载中...", 30)
         end
-        load_danmaku_for_bilibili(path, report_auto_failure)
-        return
-    end
-
-    if path:find('bahamut.akamaized.net') then
-        if AUTO_MATCHING then
-            AUTO_MATCHING_STAGE = "loading"
-            show_auto_match_status("弹幕加载中...", 30)
+        get_danmaku_fallback(path)
+        if not association_only then
+            return
         end
-        load_danmaku_for_bahamut(path, report_auto_failure)
-        return
     end
 
     local title, season_num, episod_num = parse_title()
@@ -1004,8 +1009,13 @@ function load_danmaku_for_url(path)
         else
             dir = title
         end
-        auto_load_danmaku(path, dir, filename, episod_number)
+        auto_load_danmaku(path, dir, filename, episod_number, not association_only)
         addon_danmaku(dir, false)
+        return
+    end
+    if association_only then
+        -- 关闭自动匹配时只恢复已有单视频源，不发起新的匹配。
+        addon_danmaku(nil, false)
         return
     end
     get_danmaku_with_hash(filename, path)
@@ -1351,11 +1361,31 @@ mp.register_event("file-loaded", function()
     end
 
     -- 帧率未就绪时联网匹配由上方调度 waiting 重试，这里直接结束本轮。
-    if fps < 23 then
+    -- 仅加载已有历史关联时不需要等待帧率。
+    if fps < 23 and should_auto_match then
         return
     end
 
     if not should_auto_match then
+        -- 自动匹配开关关闭：不发起新的匹配，但仍加载历史里已有的目录关联
+        -- 和单视频源（手动源/自动匹配站点源等）。
+        local association_enabled = options.auto_load or
+            (options.autoload_for_url and is_protocol(path))
+        local has_sources = next(DANMAKU.sources) ~= nil
+        if not association_enabled and not has_sources then
+            return
+        end
+        ENABLED = true
+        if is_protocol(path) and association_enabled then
+            load_danmaku_for_url(path, true)
+        elseif dir and filename then
+            if association_enabled then
+                auto_load_danmaku(path, dir, filename, nil, false)
+            end
+            addon_danmaku(dir, false)
+        else
+            addon_danmaku(nil, false)
+        end
         return
     end
 
@@ -1458,8 +1488,8 @@ mp.register_script_message("auto_load_fallback", function()
     if AUTO_MATCHING then
         AUTO_MATCHING_STAGE = "failed"
         AUTO_MATCH_FAILURE_TEXT = "自动匹配未找到弹幕，可手动搜索"
+        show_message("自动匹配未找到弹幕，可手动搜索", 3)
     end
-    show_message("自动匹配未找到弹幕，可手动搜索", 3)
     msg.info("自动加载弹幕失败")
 end)
 

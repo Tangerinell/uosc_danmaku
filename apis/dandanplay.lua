@@ -1757,7 +1757,7 @@ function handle_fetched_danmaku(data, url, from_menu)
             end
             show_message("该集弹幕内容为空，结束加载", 3)
             msg.info("该集弹幕内容为空，结束加载")
-            if not from_menu then
+            if not from_menu and AUTO_MATCHING then
                 mp.commandv("script-message", "auto_load_fallback")
             end
             return
@@ -1774,7 +1774,7 @@ function handle_fetched_danmaku(data, url, from_menu)
     else
         show_message("无数据", 3)
         msg.info("无数据")
-        if not from_menu then
+        if not from_menu and AUTO_MATCHING then
             mp.commandv("script-message", "auto_load_fallback")
         end
     end
