@@ -79,6 +79,22 @@ local function load_extra_danmaku(url, episode, number, class, id, site, title, 
     }
     write_history()
     add_danmaku_source(play_url, true)
+    -- 标记为目录级自动匹配来源（与手动添加的 user_custom 区分），
+    -- 删除时才能连同目录匹配记录一起清除。
+    local source = DANMAKU.sources[play_url]
+    if source then
+        local is_auto = AUTO_MATCHING == true
+        local keep_manual = source.manual_added == true
+        source.from = "extra_site"
+        if is_auto and not keep_manual then
+            source.auto_matched = true
+            source.manual_added = nil
+        else
+            source.manual_added = true
+            source.auto_matched = nil
+        end
+        add_source_to_history(play_url, source)
+    end
 end
 
 local function query_tmdb(title, class, menu)
@@ -777,6 +793,19 @@ mp.register_script_message("get-extra-event", function(cat, id, playlink, source
         DANMAKU.source = source_id
         write_history()
         add_danmaku_source(playlink, true)
+        -- 电影条目直接走 add_danmaku_source，不经过 load_extra_danmaku；
+        -- 自动匹配与手动搜索分别标记，避免来源类别混淆。
+        local source = DANMAKU.sources[playlink]
+        if source then
+            if is_auto then
+                source.auto_matched = true
+                source.manual_added = nil
+            else
+                source.manual_added = true
+                source.auto_matched = nil
+            end
+            add_source_to_history(playlink, source)
+        end
         if not is_auto then
             show_manual_source_added_menu("menu_anime", DANMAKU.anime, DANMAKU.episode)
         end

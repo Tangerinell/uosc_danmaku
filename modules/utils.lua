@@ -210,6 +210,30 @@ function is_protocol(path)
     return type(path) == 'string' and (path:find('^%a[%w.+-]-://') ~= nil or path:find('^%a[%w.+-]-:%?') ~= nil)
 end
 
+-- 清理用户输入的弹幕源地址/路径：去掉首尾空白及成对包裹的引号
+-- （Windows 资源管理器“复制文件地址”会带英文双引号）。
+function clean_source_input(text)
+    if type(text) ~= "string" then return text end
+    local s = text:gsub("^%s+", ""):gsub("%s+$", "")
+    local quote_pairs = {
+        { '"', '"' },
+        { "'", "'" },
+        { "“", "”" },
+        { "‘", "’" },
+    }
+    for _, pair in ipairs(quote_pairs) do
+        local open_q, close_q = pair[1], pair[2]
+        if #s > #open_q + #close_q
+            and s:sub(1, #open_q) == open_q
+            and s:sub(-#close_q) == close_q then
+            s = s:sub(#open_q + 1, -#close_q - 1)
+            s = s:gsub("^%s+", ""):gsub("%s+$", "")
+            break
+        end
+    end
+    return s
+end
+
 function sanitize_filename(name)
     if not name or name == "" then
         return "danmaku"

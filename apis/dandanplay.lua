@@ -12,6 +12,19 @@ local function match_debug(fmt, ...)
     end
 end
 
+-- 当前播放的媒体本身就是该 URL（如直接播放 bilibili/优酷网络视频）时，
+-- 对应的站点弹幕来源属于自动获取，即使它此前以 user_custom 存在过。
+local function is_current_media_url(url)
+    local current = mp.get_property("path")
+    return current ~= nil and url == current
+end
+
+local function mark_auto_source_if_current_media(url, source)
+    if source and source.from == "user_custom" and is_current_media_url(url) then
+        source.auto_matched = true
+    end
+end
+
 -- 提前声明，供 match_episode 在函数定义之前引用。
 local classify_search_result_type
 
@@ -115,8 +128,13 @@ function get_danmaku_fallback(query)
             if data ~= nil and data["xml"] ~= nil then
                 if DANMAKU.sources[query] ~= nil then
                     DANMAKU.sources[query]["data"] = data["xml"]
+                    mark_auto_source_if_current_media(query, DANMAKU.sources[query])
                 else
-                    DANMAKU.sources[query] = {from = "user_custom", data = data["xml"]}
+                    DANMAKU.sources[query] = {
+                        from = "user_custom",
+                        auto_matched = AUTO_MATCHING == true or is_current_media_url(query),
+                        data = data["xml"],
+                    }
                 end
                 load_danmaku(true)
                 return
@@ -1672,8 +1690,14 @@ function save_danmaku_data(comments, query, danmaku_source)
 
     if DANMAKU.sources[query] ~= nil then
         DANMAKU.sources[query]["data"] = danmaku_list
+        mark_auto_source_if_current_media(query, DANMAKU.sources[query])
     else
-        DANMAKU.sources[query] = {from = danmaku_source, data = danmaku_list}
+        DANMAKU.sources[query] = {
+            from = danmaku_source,
+            auto_matched = danmaku_source == "user_custom"
+                and (AUTO_MATCHING == true or is_current_media_url(query)),
+            data = danmaku_list,
+        }
     end
 end
 
@@ -1682,8 +1706,13 @@ function save_danmaku_xml(url, xml_string)
 
     if DANMAKU.sources[url] ~= nil then
         DANMAKU.sources[url]["data"] = danmaku_list
+        mark_auto_source_if_current_media(url, DANMAKU.sources[url])
     else
-        DANMAKU.sources[url] = {from = "user_custom", data = danmaku_list}
+        DANMAKU.sources[url] = {
+            from = "user_custom",
+            auto_matched = AUTO_MATCHING == true or is_current_media_url(url),
+            data = danmaku_list,
+        }
     end
 end
 
@@ -1692,8 +1721,13 @@ function save_danmaku_json(url, json_string)
 
     if DANMAKU.sources[url] ~= nil then
         DANMAKU.sources[url]["data"] = danmaku_list
+        mark_auto_source_if_current_media(url, DANMAKU.sources[url])
     else
-        DANMAKU.sources[url] = {from = "user_custom", data = danmaku_list}
+        DANMAKU.sources[url] = {
+            from = "user_custom",
+            auto_matched = AUTO_MATCHING == true or is_current_media_url(url),
+            data = danmaku_list,
+        }
     end
 end
 
@@ -1704,8 +1738,13 @@ function save_danmaku_downloaded(url, downloaded_file)
     end
     if DANMAKU.sources[url] ~= nil then
         DANMAKU.sources[url]["data"] = danmaku_list
+        mark_auto_source_if_current_media(url, DANMAKU.sources[url])
     else
-        DANMAKU.sources[url] = {from = "user_custom", data = danmaku_list}
+        DANMAKU.sources[url] = {
+            from = "user_custom",
+            auto_matched = AUTO_MATCHING == true or is_current_media_url(url),
+            data = danmaku_list,
+        }
     end
 end
 
@@ -1724,6 +1763,13 @@ function handle_fetched_danmaku(data, url, from_menu)
             return
         end
         save_danmaku_data(data["comments"], url, "api_server")
+        local source = DANMAKU.sources[url]
+        if source and from_menu then
+            -- 手动搜索结果：即使用的是弹弹play API，也属于用户手动选择。
+            source.manual_added = true
+            source.auto_matched = nil
+            add_source_to_history(url, source)
+        end
         load_danmaku(from_menu)
     else
         show_message("无数据", 3)
@@ -1776,6 +1822,8 @@ end
 
 --通过输入源url获取弹幕库
 function add_danmaku_source(query, from_menu)
+    query = clean_source_input(query)
+    if not query or query == "" then return end
     if DANMAKU.sources[query] == nil then
         DANMAKU.sources[query] = {from = "user_custom"}
     end
@@ -1793,6 +1841,7 @@ function add_danmaku_source(query, from_menu)
 end
 
 function add_danmaku_source_local(query, from_menu)
+    query = clean_source_input(query)
     local path = normalize(query)
     if not file_exists(path) then
         msg.warn("无效的文件路径")
@@ -1808,6 +1857,12 @@ function add_danmaku_source_local(query, from_menu)
         DANMAKU.sources[query]["data"] = parse_danmaku_file(path)
     else
         DANMAKU.sources[query] = {from = "user_local", data = parse_danmaku_file(path)}
+    end
+
+    -- 手动添加时主流程已在识别来源之前写过一次历史记录（from 还是 user_custom），
+    -- 这里用识别后的 user_local 覆盖，保证重启后仍能按本地文件源处理。
+    if from_menu then
+        add_source_to_history(query, DANMAKU.sources[query])
     end
 
     set_danmaku_button()

@@ -499,7 +499,7 @@ local function clear_source()
     write_json_file(HISTORY_PATH, history)
 
     for url, source in pairs(DANMAKU.sources) do
-        if source.from == "user_custom" then
+        if source.from ~= "api_server" and source.from ~= "extra_site" then
             DANMAKU.sources[url] = nil
         end
     end
@@ -636,16 +636,53 @@ function remove_source_from_history(rm_source)
         local history = utils.parse_json(history_json) or {}
 
         if history[path] ~= nil and history[path]["sources"] ~= nil then
+            local target = clean_source_input(rm_source)
             for source in pairs(history[path]["sources"]) do
-                if source == rm_source then
+                if source == rm_source or clean_source_input(source) == target then
                     history[path]["sources"][source] = nil
-                    break
                 end
             end
         end
 
         write_json_file(HISTORY_PATH, history)
     end
+end
+
+-- 删除自动匹配来源（API 或 bilibili/优酷等外部站点）时，
+-- 清除当前视频所在目录的自动匹配记录。之后不会按历史记录直接复用该来源；
+-- 重新自动匹配时仍可再次匹配到它。
+-- 传入 source_url 时只清除目录记录里 extra.play_url 与该来源一致的情况，
+-- 这样删除手动添加的源时不会误删其他来源的目录匹配记录。
+function clear_auto_match_history(source_url)
+    local dir = get_history_directory()
+    if not dir then return false end
+    local history_json = read_file(HISTORY_PATH)
+    if not history_json then return false end
+    local history = utils.parse_json(history_json) or {}
+    local changed = false
+    local dir_record = history[dir]
+    local should_clear_dir = dir_record ~= nil and
+        (source_url == nil or (dir_record.extra and dir_record.extra.play_url == source_url))
+    if should_clear_dir then
+        history[dir] = nil
+        changed = true
+    end
+    -- 清理旧版本可能遗留的逐视频删除标记。
+    local path = mp.get_property("path")
+    if path and is_protocol(path) then
+        path = remove_query(path)
+    end
+    local record = path and history[path]
+    if record and (record.deleted_api_episodes or record.api_auto_disabled) then
+        record.deleted_api_episodes = nil
+        record.api_auto_disabled = nil
+        if next(record) == nil then history[path] = nil end
+        changed = true
+    end
+    if changed then
+        write_json_file(HISTORY_PATH, history)
+    end
+    return changed
 end
 
 function add_source_to_history(add_url, add_source)
@@ -668,6 +705,8 @@ function add_source_to_history(add_url, add_source)
     local record = history[path]["sources"][add_url]
     record.from = add_source.from or "user_custom"
     record.blocked = add_source.blocked or false
+    record.auto_matched = add_source.auto_matched == true or nil
+    record.manual_added = add_source.manual_added == true or nil
 
    local delay_segments = shallow_copy(add_source.delay_segments or {})
     if #delay_segments > 0 then
@@ -700,30 +739,45 @@ function read_danmaku_source_record(path)
     local upgraded_sources = {}
 
     if is_nested_table(sources) then
-        for source, data in pairs(sources) do
-            local from = data.from or "user_custom"
-            local blocked = data.blocked or false
-            local delay_segments = shallow_copy(data.delay_segments or {})
-            if data.delay ~= nil then
-                for i = #delay_segments, 1, -1 do
-                    if delay_segments[i].start == 0 then
-                        table.remove(delay_segments, i)
-                    end
-                end
-                table.insert(delay_segments, 1, { start = 0, delay = tonumber(data.delay) })
-            end
-            if #delay_segments > 0 then
-                delay_segments = merge_delay_segments(delay_segments)
+        local migrated = false
+        for raw_source, data in pairs(sources) do
+            local source = clean_source_input(raw_source)
+            if source ~= raw_source then
+                -- 旧版本把带引号的路径直接写进了历史，这类记录从未成功加载过，
+                -- 读取时直接丢弃，避免删除后又被重新清理成有效来源。
+                migrated = true
             else
-                delay_segments = nil
-            end
+                local from = data.from or "user_custom"
+                local blocked = data.blocked or false
+                local delay_segments = shallow_copy(data.delay_segments or {})
+                if data.delay ~= nil then
+                    for i = #delay_segments, 1, -1 do
+                        if delay_segments[i].start == 0 then
+                            table.remove(delay_segments, i)
+                        end
+                    end
+                    table.insert(delay_segments, 1, { start = 0, delay = tonumber(data.delay) })
+                end
+                if #delay_segments > 0 then
+                    delay_segments = merge_delay_segments(delay_segments)
+                else
+                    delay_segments = nil
+                end
 
-            DANMAKU.sources[source] = {
-                from = from,
-                blocked = blocked,
-                delay_segments = delay_segments,
-                from_history = true,
-            }
+                DANMAKU.sources[source] = {
+                    from = from,
+                    blocked = blocked,
+                    auto_matched = data.auto_matched == true,
+                    manual_added = data.manual_added == true,
+                    delay_segments = delay_segments,
+                    from_history = true,
+                }
+                upgraded_sources[source] = shallow_copy(DANMAKU.sources[source])
+            end
+        end
+        if migrated then
+            record.sources = next(upgraded_sources) and upgraded_sources or nil
+            write_json_file(HISTORY_PATH, history)
         end
     else
         for _, raw in ipairs(sources) do

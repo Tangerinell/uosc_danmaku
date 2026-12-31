@@ -966,7 +966,32 @@ function open_input_menu()
     end
 end
 
--- 打开弹幕源添加管理菜单
+-- 是否为本地弹幕文件源。
+-- 旧版历史记录可能把本地文件源记成 user_custom，因此除 from 外再按路径兜底判断。
+local function is_local_danmaku_source(url, source)
+    if type(url) ~= "string" or type(source) ~= "table" then return false end
+    if source.from == "api_server" then return false end
+    if source.from == "user_local" then return true end
+    if is_protocol(url) then return false end
+    local lower = url:lower()
+    return lower:match("%.xml$") ~= nil or lower:match("%.json$") ~= nil
+end
+
+-- 菜单显示的来源类别：自动匹配（API 与外部站点统一）、本地文件、用户添加。
+local function get_source_origin_label(source, local_file)
+    if local_file then
+        return "本地文件"
+    end
+    if source.manual_added == true then
+        return "用户添加"
+    end
+    if source.from == "api_server" or source.from == "extra_site" or source.auto_matched == true then
+        return "自动匹配"
+    end
+    return "用户添加"
+end
+
+-- 打开弹幕源设置菜单
 function open_add_menu_get()
     local menu_log, deal_value = {}, {}
 
@@ -981,28 +1006,47 @@ function open_add_menu_get()
         local serial = 0
         for url, source in pairs(DANMAKU.sources) do
             if source.data then
+                local local_file = is_local_danmaku_source(url, source)
                 if source.from == "api_server" then
+                    local origin_label = "[来源：" .. get_source_origin_label(source, false) .. "]"
                     serial = serial + 1
                     local action = source.blocked and "unblock" or "block"
-                    local text = string.format("  [%02d] %s [来源：弹幕服务器%s]  ", serial, url,
-                        source.blocked and "（已屏蔽）" or "（未屏蔽）")
+                    local action_label = source.blocked and "解除屏蔽" or "屏蔽"
+                    local text = string.format("  [%02d] %s %s (%s)  ", serial, url, origin_label, action_label)
                     local style = (tonumber(select_num) == serial) and "{\\c&HFFDE7F&\\b1}" or (action == "unblock" and "{\\c&H4C4CC3&\\b0}" or "{\\c&HCCCCCC&\\b0}")
                     deal_value[serial] = {value = url, action = action}
                     table.insert(menu_log, {text = text, style = style})
+
+                    serial = serial + 1
+                    local text_del = string.format("  [%02d] %s %s (删除)  ", serial, url, origin_label)
+                    local style_del = (tonumber(select_num) == serial) and "{\\c&HFFDE7F&\\b1}" or "{\\c&HCCCCCC&\\b0}"
+                    deal_value[serial] = {value = url, action = "delete"}
+                    table.insert(menu_log, {text = text_del, style = style_del})
                 else
+                    local origin_label = "[来源：" .. get_source_origin_label(source, local_file) .. "]"
                     serial = serial + 1
                     local action1 = source.blocked and "unblock" or "block"
-                    local text1 = string.format("  [%02d] %s [来源：用户添加]%s  ", serial, url, source.blocked and " (已屏蔽)" or "（未屏蔽）")
+                    local action_label1 = source.blocked and "解除屏蔽" or "屏蔽"
+                    local text1 = string.format("  [%02d] %s %s (%s)  ", serial, url, origin_label, action_label1)
                     local style1 = (tonumber(select_num) == serial) and "{\\c&HFFDE7F&\\b1}" or (action1 == "unblock" and "{\\c&H4C4CC3&\\b0}" or "{\\c&HCCCCCC&\\b0}")
                     deal_value[serial] = {value = url, action = action1}
                     table.insert(menu_log, {text = text1, style = style1})
 
                     serial = serial + 1
                     local action2 = "delete"
-                    local text2 = string.format("  [%02d] %s [来源：用户添加] (删除)  ", serial, url)
+                    local text2 = string.format("  [%02d] %s %s (删除)  ", serial, url, origin_label)
                     local style2 = (tonumber(select_num) == serial) and "{\\c&HFFDE7F&\\b1}" or "{\\c&HCCCCCC&\\b0}"
                     deal_value[serial] = {value = url, action = action2}
                     table.insert(menu_log, {text = text2, style = style2})
+
+                    if local_file then
+                        serial = serial + 1
+                        local action3 = "delete_with_file"
+                        local text3 = string.format("  [%02d] %s %s (删除条目并删除原文件)  ", serial, url, origin_label)
+                        local style3 = (tonumber(select_num) == serial) and "{\\c&HFFDE7F&\\b1}" or "{\\c&HCCCCCC&\\b0}"
+                        deal_value[serial] = {value = url, action = action3}
+                        table.insert(menu_log, {text = text3, style = style3})
+                    end
                 end
             end
         end
@@ -1039,14 +1083,15 @@ function open_add_menu_get()
         local hints = {
             block = "按回车执行，屏蔽该弹幕源",
             unblock = "按回车执行，解除该弹幕源的屏蔽",
-            delete = "按回车执行，删除该弹幕源"
+            delete = "按回车执行，删除该弹幕源（不删除原文件）",
+            delete_with_file = "按回车执行，删除该条目并删除对应的本地弹幕文件"
         }
-        return hints[action] or "按回车执行，获取输入源地址url的弹幕"
+        return hints[action] or "按回车执行，从输入的 URL 或路径添加弹幕"
     end
 
     input.get({
         keep_open = true,
-        prompt = "请在此输入源地址url: ",
+        prompt = "输入 URL 或路径添加弹幕: ",
         opened = function() show_menu() end,
         edited = function(text)
             text = text:gsub("^%s*(.-)%s*$", "%1")
@@ -1073,8 +1118,7 @@ function open_add_menu_get()
             local event = num and deal_value[num]
 
             if event then
-                local args = string.format('{"type":"activate","value":"%s","action":"%s"}',
-                    string.gsub(event.value, '\\', '\\\\'), event.action)
+                local args = utils.format_json({type = "activate", value = event.value, action = event.action})
                 mp.commandv("script-message-to", mp.get_script_name(), "setup-danmaku-source", args)
             else
                 input.terminate()
@@ -1094,33 +1138,38 @@ function open_add_menu_uosc()
             local count_text = string.format("（%d条）弹幕", count)
             local item = {title = utf8_sub(url, 1, 100), value = url, keep_open = true,}
             if source.from == "api_server" then
+                local actions = {}
+                item.hint = "来源：" .. get_source_origin_label(source, false)
+                    .. " · " .. count .. " 条弹幕"
                 if source.blocked then
-                    item.hint = "来源：弹幕服务器（已屏蔽）"
-                    item.actions = {{icon = "check", name = "unblock", label = "解除屏蔽" .. count_text},}
+                    table.insert(actions, {icon = "check", name = "unblock", label = "解除屏蔽" .. count_text})
                 else
-                    item.hint = "来源：弹幕服务器（未屏蔽）"
-                    item.actions = {{icon = "not_interested", name = "block", label = "屏蔽" .. count_text},}
+                    table.insert(actions, {icon = "not_interested", name = "block", label = "屏蔽" .. count_text})
                 end
+                table.insert(actions, {icon = "delete", name = "delete", label = "删除" .. count_text})
+                item.actions = actions
             else
-                item.hint = "来源：用户添加"
+                local local_file = is_local_danmaku_source(url, source)
+                item.hint = "来源：" .. get_source_origin_label(source, local_file)
+                    .. " · " .. count .. " 条弹幕"
+                local actions = {}
                 if source.blocked then
-                    item.actions = {
-                        {icon = "check", name = "unblock", label = "解除屏蔽" .. count_text},
-                        {icon = "delete", name = "delete", label = "删除" .. count_text},
-                    }
+                    table.insert(actions, {icon = "check", name = "unblock", label = "解除屏蔽" .. count_text})
                 else
-                    item.actions = {
-                        {icon = "not_interested", name = "block", label = "屏蔽" .. count_text},
-                        {icon = "delete", name = "delete", label = "删除" .. count_text},
-                    }
+                    table.insert(actions, {icon = "not_interested", name = "block", label = "屏蔽" .. count_text})
                 end
+                table.insert(actions, {icon = "delete", name = "delete", label = "删除" .. count_text})
+                if local_file then
+                    table.insert(actions, {icon = "delete_forever", name = "delete_with_file", label = "删除条目并删除原文件"})
+                end
+                item.actions = actions
             end
             table.insert(sources, item)
         end
     end
     local menu_props = {
         type = "menu_source",
-        title = "在此输入源地址url",
+        title = "输入 URL 或路径添加弹幕",
         search_style = "palette",
         search_debounce = "submit",
         on_search = { "script-message-to", mp.get_script_name(), "add-source-event" },
@@ -1906,7 +1955,7 @@ end
 -- 总集合弹幕菜单
 local total_menu_items_config = {
     { title = "弹幕搜索", action = "open_search_danmaku_menu" },
-    { title = "从源添加弹幕", action = "open_add_source_menu" },
+    { title = "弹幕源设置", action = "open_add_source_menu" },
     { title = "弹幕源延迟设置", action = "open_source_delay_menu" },
     { title = "弹幕样式", action = "open_danmaku_style_menu" },
     { title = "弹幕屏蔽", action = "open_blacklist_menu" },
@@ -2034,7 +2083,7 @@ mp.commandv(
     "danmaku_source",
     utils.format_json({
         icon = "add_box",
-        tooltip = "从源添加弹幕",
+        tooltip = "弹幕源设置",
         command = "script-message open_add_source_menu",
     })
 )
@@ -2262,16 +2311,78 @@ mp.register_script_message("setup-danmaku-style", function(query, text)
     end
 end)
 
+-- 删除本地弹幕文件源：先删原文件，成功（或文件本就不存在）后再移除条目与历史记录。
+-- 返回值：是否已移除条目, 是否实际删除了原文件
+local function delete_local_danmaku_source(url)
+    local source = DANMAKU.sources[url]
+    if not is_local_danmaku_source(url, source) then
+        show_message("[弹幕源] 仅本地弹幕文件支持删除原文件", 3)
+        return false
+    end
+
+    local path = normalize(url)
+    if type(path) ~= "string" or path == "" or is_protocol(path) then
+        show_message("[弹幕源] 无效的本地文件路径，已取消删除", 3)
+        return false
+    end
+    local lower = path:lower()
+    if not (lower:match("%.xml$") or lower:match("%.json$")) then
+        show_message("[弹幕源] 仅支持删除 .xml / .json 弹幕文件", 3)
+        return false
+    end
+
+    local removed_file = false
+    if file_exists(path) then
+        local ok, err = os.remove(path)
+        if not ok then
+            msg.error("删除原弹幕文件失败：" .. path .. " (" .. tostring(err) .. ")")
+            show_message("[弹幕源] 删除原文件失败，条目已保留", 3)
+            return false
+        end
+        removed_file = true
+        msg.info("已删除原弹幕文件：" .. path)
+    else
+        msg.info("原弹幕文件不存在，仅移除条目：" .. path)
+    end
+
+    DANMAKU.sources[url] = nil
+    remove_source_from_history(url)
+    return true, removed_file
+end
+
 mp.register_script_message('setup-danmaku-source', function(json)
     local event = utils.parse_json(json)
     if event.type == 'activate' then
 
         if event.action == "delete" then
+            local source = DANMAKU.sources[event.value]
+            if source and type(clear_auto_match_history) == "function" then
+                if source.from == "api_server" or source.from == "extra_site" or source.auto_matched == true then
+                    clear_auto_match_history()
+                else
+                    clear_auto_match_history(event.value)
+                end
+            end
             DANMAKU.sources[event.value] = nil
             remove_source_from_history(event.value)
             mp.commandv("script-message-to", "uosc", "close-menu", "menu_source")
             open_add_menu()
             load_danmaku(true, nil, true)
+        end
+
+        if event.action == "delete_with_file" then
+            local ok, removed_file = delete_local_danmaku_source(event.value)
+            if ok then
+                if removed_file then
+                    show_message("[弹幕源] 已删除条目并删除原文件", 3)
+                else
+                    show_message("[弹幕源] 原文件已不存在，已删除条目", 3)
+                end
+                mp.commandv("script-message-to", "uosc", "close-menu", "menu_source")
+                open_add_menu()
+                load_danmaku(true, nil, true)
+            end
+            return
         end
 
         if event.action == "block" then
