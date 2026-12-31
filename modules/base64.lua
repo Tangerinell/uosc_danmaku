@@ -45,9 +45,12 @@ if not extract then
 			return w
 		end
 	else -- Lua 5.3+
-		extract = load[[return function( v, from, width )
+		local source = [[return function( v, from, width )
 			return ( v >> from ) & ((1 << width) - 1)
-		end]]()
+		end]]
+		local loader = loadstring or load
+		local chunk = assert(loader(source))
+		extract = chunk()
 	end
 end
 
